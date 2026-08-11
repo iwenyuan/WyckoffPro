@@ -16,9 +16,18 @@ def test_spring_detection():
     
     config = {"signals": {"min_likelihood_to_record": 0.3}}
     detector = SignalDetector(config)
-    thresholds = Thresholds(avg_vol_20=100, atr_20=0.5, bg_vol_threshold=80, climax_vol_threshold=200, 
-                            climax_range_threshold=1.0, test_vol_ratio=0.8, st_vol_ratio=0.7, joc_vol_threshold=150)
-                            
+    # 字段需与 engine.thresholds.Thresholds 对齐（旧参 bg_vol_threshold / test_vol_ratio 已废弃）
+    thresholds = Thresholds(
+        avg_vol_20=100,
+        atr_20=0.5,
+        low_vol_threshold=80,
+        climax_vol_threshold=200,
+        climax_range_threshold=1.0,
+        st_vol_ratio=0.7,
+        joc_vol_threshold=150,
+        spring_max_penetration=0.75,
+    )
+
     ctx = {"tr_lower": 9.0, "has_sc": True}
     
     signals = detector.scan(df, thresholds, phase_code="ACC-B", context=ctx)
