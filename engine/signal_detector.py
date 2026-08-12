@@ -100,6 +100,31 @@ class SignalDetector:
 
         return signals
 
+    def score_all(self, df: pd.DataFrame, thresholds: Thresholds,
+                  phase_code: str = "", context: dict = None) -> Dict[str, tuple]:
+        """
+        对全部信号打分（含未达阈值），供诊断模式使用。
+        返回 {signal_type: (likelihood, detail)}
+        """
+        if df.empty or len(df) < 5:
+            return {}
+        bar = df.iloc[-1]
+        ctx = context or self._build_context(df)
+        detectors = [
+            ("SC", self._detect_sc), ("AR", self._detect_ar), ("ST", self._detect_st),
+            ("Spring", self._detect_spring), ("SOS", self._detect_sos), ("SOW", self._detect_sow),
+            ("UT", self._detect_ut), ("UTAD", self._detect_utad), ("JOC", self._detect_joc),
+            ("BreakIce", self._detect_breakice), ("LPSY", self._detect_lpsy),
+            ("VDB", self._detect_vdb), ("BC", self._detect_bc), ("PSY", self._detect_psy),
+        ]
+        out: Dict[str, tuple] = {}
+        for sig_type, fn in detectors:
+            try:
+                out[sig_type] = fn(bar, df, thresholds, ctx)
+            except Exception as e:
+                out[sig_type] = (0.0, f"检测失败: {e}")
+        return out
+
     # ─── 各信号检测函数 ───
 
     def _detect_sc(self, bar, df, t: Thresholds, ctx: dict) -> tuple[float, str]:

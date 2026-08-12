@@ -92,4 +92,5 @@ with c2:
     st.markdown("**🧪 Backtest 历史回测**\n\n根据历史信号评估策略有效性")
 with c3:
     st.markdown("**🗄️ DataHub 数据仓库**\n\n全量 Tushare 数据，含日线、财务、宏观、概念等25+张表")
-    st.markdown("**⚙️ Settings 系统设置**\n\n配置 AI API、数据源、自选股等")
+    st.markdown("**⚙️ Settings 系统设置**\n\n配置 AI API、数据源、自选股、告警等")
+    st.markdown("**🩺 Diagnostics 诊断**\n\n解释为何未触发 / 差一点触发信号（near-miss）")

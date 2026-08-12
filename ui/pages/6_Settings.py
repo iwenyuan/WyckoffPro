@@ -9,13 +9,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../.
 from main import storage, collector
 from config.runtime import (
     load_yaml, apply_env_overrides, mask_secret,
-    update_settings, apply_to_main_module, DEFAULT_YAML,
+    update_settings, apply_to_main_module, DEFAULT_YAML, save_yaml,
 )
 
 st.set_page_config(page_title="Settings - WyckoffPro", page_icon="⚙️")
 st.title("⚙️ 系统设置")
 
-tab1, tab2, tab3 = st.tabs(["自选股管理 (Watchlist)", "系统参数", "数据同步"])
+tab1, tab2, tab3, tab4 = st.tabs(["自选股管理 (Watchlist)", "系统参数", "数据同步", "告警"])
 
 with tab1:
     st.subheader("当前自选股")
@@ -142,3 +142,69 @@ with tab3:
                 st.rerun()
             except Exception as e:
                 st.error(f"同步失败: {e}")
+
+with tab4:
+    st.subheader("盘后告警")
+    cfg = load_yaml()
+    alert_cfg = cfg.setdefault("alerts", {})
+    with st.form("alerts_form"):
+        enabled = st.checkbox("启用告警", value=bool(alert_cfg.get("enabled", True)))
+        channels = st.multiselect(
+            "通道",
+            options=["local", "telegram"],
+            default=alert_cfg.get("channels") or ["local"],
+        )
+        cooldown = st.number_input(
+            "冷却小时数", min_value=1.0, max_value=168.0,
+            value=float(alert_cfg.get("cooldown_hours", 20)),
+        )
+        tg_token = st.text_input(
+            "Telegram Bot Token",
+            value="",
+            type="password",
+            placeholder=mask_secret(alert_cfg.get("telegram_bot_token", "") or os.getenv("TELEGRAM_BOT_TOKEN", "")) or "未配置",
+            help="也可设置环境变量 TELEGRAM_BOT_TOKEN",
+        )
+        tg_chat = st.text_input(
+            "Telegram Chat ID",
+            value=alert_cfg.get("telegram_chat_id") or os.getenv("TELEGRAM_CHAT_ID", "") or "",
+            help="也可设置环境变量 TELEGRAM_CHAT_ID",
+        )
+        saved = st.form_submit_button("💾 保存告警配置")
+
+    if saved:
+        alert_cfg["enabled"] = enabled
+        alert_cfg["channels"] = channels or ["local"]
+        alert_cfg["cooldown_hours"] = float(cooldown)
+        if tg_token:
+            alert_cfg["telegram_bot_token"] = ""  # 优先 env
+            from config.runtime import write_env_secrets, ENV_PATH
+            # 追加 telegram 到 env
+            existing = {}
+            if os.path.exists(ENV_PATH):
+                with open(ENV_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            k, v = line.split("=", 1)
+                            existing[k.strip()] = v.strip()
+            existing["TELEGRAM_BOT_TOKEN"] = tg_token.strip()
+            if tg_chat:
+                existing["TELEGRAM_CHAT_ID"] = tg_chat.strip()
+            with open(ENV_PATH, "w", encoding="utf-8") as f:
+                f.write("\n".join(f"{k}={v}" for k, v in existing.items()) + "\n")
+            os.environ["TELEGRAM_BOT_TOKEN"] = tg_token.strip()
+        if tg_chat:
+            alert_cfg["telegram_chat_id"] = tg_chat.strip()
+            os.environ["TELEGRAM_CHAT_ID"] = tg_chat.strip()
+        save_yaml(cfg)
+        try:
+            from main import alert_dispatcher as ad
+            from alerts.notifier import AlertDispatcher
+            import main as m
+            m.alert_dispatcher = AlertDispatcher(apply_env_overrides(cfg), storage=storage)
+        except Exception:
+            pass
+        st.success("告警配置已保存。")
+
+    st.caption("CLI / Docker: `python main.py scan-alert` 或 `docker compose --profile scanner run --rm scanner`")

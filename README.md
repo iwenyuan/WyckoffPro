@@ -76,17 +76,29 @@ ai:
 
 ## 💻 使用说明 (Usage)
 
-使用虚拟环境启动命令：
-source .venv/bin/activate && streamlit run ui/app.py
-
-启动 Streamlit 交互式界面：
-
+### 本机启动
 ```bash
+pip install -r requirements.txt
+# 配置 Tushare / DeepSeek（Settings 页或 .env）
 streamlit run ui/app.py
 ```
+浏览器打开 `http://localhost:8501`：Settings 添加自选股 → Scanner 扫描 → Analysis / Diagnostics 查看。
 
-终端执行完毕后，通常您的默认浏览器会自动打开 `http://localhost:8501`。
-你可以通过主界面的 **Settings (设置)** 录入你要监控并分析的标的代码 (例：`000001.SZ`, `600519.SH`)，然后切换到 **Scanner (扫描)** 一键执行分析管线。
+### Docker 一键启动
+```bash
+# 可选：准备 .env（TUSHARE_TOKEN / DEEPSEEK_API_KEY / TELEGRAM_*）
+docker compose up -d --build
+# UI: http://localhost:8501
+
+# 盘后扫描 + 告警（一次性）
+docker compose --profile scanner run --rm scanner
+```
+
+### 盘后告警 CLI
+```bash
+python main.py scan-alert
+```
+告警写入 `logs/alerts_YYYY-MM-DD.log`；配置 Telegram 后可推送到手机（Settings → 告警）。
 
 ---
 

@@ -75,6 +75,29 @@ ai:
     - JOC
     - BreakIce
     - LPSY
+alerts:
+  enabled: true
+  channels:
+  - local
+  cooldown_hours: 20
+  min_advice_types:
+  - BUY
+  - STRONG_BUY
+  - REDUCE
+  - SELL
+  min_signal_likelihood: 0.6
+  critical_signals:
+  - Spring
+  - JOC
+  - BreakIce
+  - SOW
+  alert_on_ce_levels:
+  - ORANGE
+  - RED
+  telegram_bot_token: ''
+  telegram_chat_id: ''
+diagnostics:
+  near_miss_band: 0.15
 ui:
   theme: dark
   default_period: daily

@@ -71,6 +71,8 @@ from trade.plan_generator import TradePlanGenerator
 from trade.position_tracker import PositionTracker
 from data.tushare_hub import TushareHub
 from data.trading_calendar import TradingCalendar
+from alerts.notifier import AlertDispatcher, build_alerts_from_scan
+from engine.diagnostics import SignalDiagnostics
 
 
 # ─── 单例初始化 ───
@@ -89,6 +91,8 @@ channel_analyzer = ChannelAnalyzer()
 pnf_analyzer = PnFAnalyzer()
 mtf_analyzer = MTFAnalyzer()
 trading_calendar = TradingCalendar(storage)
+signal_diagnostics = SignalDiagnostics(config)
+alert_dispatcher = AlertDispatcher(config, storage=storage)
 
 llm = LLMClient(config)
 falsification_engine = FalsificationEngine(llm, config)
@@ -632,39 +636,61 @@ async def _ensure_htf_phase(stock_code: str, htf: str = "weekly"):
     return phase_fsm.process_bar(stock_code, df_htf, sigs, ce_stub, htf)
 
 
+async def scan_watchlist_with_alerts(ai_enabled: bool = None) -> List[dict]:
+    """扫描全部自选股并发送告警。供 CLI / Docker scanner 使用。"""
+    if ai_enabled is None:
+        ai_enabled = bool(config.get("ai", {}).get("enabled", False))
+    wl = storage.get_watchlist()
+    results = []
+    all_alerts = []
+    for w in wl:
+        code = w["stock_code"]
+        name = w.get("stock_name", "")
+        try:
+            res = await daily_analysis_pipeline(code, "daily", ai_enabled=ai_enabled)
+            if "error" in res:
+                logger.error(f"{code} 扫描失败: {res['error']}")
+                continue
+            results.append(res)
+            alerts = build_alerts_from_scan(res, config, stock_name=name)
+            all_alerts.extend(alerts)
+        except Exception as e:
+            logger.error(f"{code} 扫描异常: {e}")
+    sent = alert_dispatcher.dispatch(all_alerts)
+    logger.info(f"扫描完成: {len(results)} 只股票, 告警候选 {len(all_alerts)}, 已发送 {len(sent)}")
+    return results
+
+
 if __name__ == "__main__":
     import sys
     cmd = sys.argv[1] if len(sys.argv) > 1 else "analyze"
     stocks = [s["stock_code"] for s in storage.get_watchlist()]
 
     if cmd == "hub-full":
-        # 首次全量同步所有数据（耗时较长）
         tushare_hub.full_sync(stocks)
 
     elif cmd == "hub-daily":
-        # 每日收盘后增量同步
         trade_date = sys.argv[2] if len(sys.argv) > 2 else None
         tushare_hub.daily_sync(stocks, trade_date)
 
     elif cmd == "hub-weekly":
-        # 每周末深度同步
         tushare_hub.weekly_sync(stocks)
 
     elif cmd == "hub-monthly":
-        # 每月宏观数据
         tushare_hub.monthly_sync()
 
     elif cmd == "kline-full":
-        # 全量A股历史日线（增量续传），可选参数：年数，默认5年
         years = int(sys.argv[2]) if len(sys.argv) > 2 else 5
         tushare_hub.sync_all_klines_full(history_years=years)
 
     elif cmd == "kline-daily":
-        # 单日全市场日线（2次API调用），可选参数：交易日期 YYYYMMDD
         trade_date = sys.argv[2] if len(sys.argv) > 2 else None
         tushare_hub.sync_klines_daily(trade_date)
 
+    elif cmd == "scan-alert":
+        # 盘后扫描 + 告警（Docker profile / cron）
+        asyncio.run(scan_watchlist_with_alerts())
+
     else:
-        # 默认：威科夫分析 pipeline
         for s in stocks:
             asyncio.run(daily_analysis_pipeline(s))
