@@ -45,9 +45,9 @@ class NineBuyingTests:
 
         results = {}
 
-        # T1: 下跌目标已达到
-        pf_target = context.get("pf_target", 0)
-        t1_passed = pf_target > 0 and close <= pf_target * 1.05 if pf_target else True
+        # T1: 下跌目标已达到（无有效目标则判定未通过，避免空目标虚通过）
+        pf_target = context.get("pf_target", 0) or 0
+        t1_passed = pf_target > 0 and close <= pf_target * 1.05
         results["T1"] = TestResult("下跌目标已达到（P&F）", t1_passed,
                                    f"P&F目标: {pf_target:.2f}, 当前: {close:.2f}")
 

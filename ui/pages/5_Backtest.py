@@ -71,9 +71,9 @@ tab_run, tab_data, tab_history = st.tabs(["🚀 策略回测", "📊 数据明�
 # Tab 1: 策略回测
 # ────────────────────────────────────────────────────────
 ALL_SIGNALS = ["SC", "AR", "ST", "Spring", "SOS", "SOW",
-               "UT", "UTAD", "JOC", "LPSY", "VDB", "BC", "PSY"]
+               "UT", "UTAD", "JOC", "BreakIce", "LPSY", "VDB", "BC", "PSY"]
 ENTRY_DEFAULT = ["Spring", "JOC", "SOS"]
-EXIT_DEFAULT  = ["SOW", "LPSY", "UTAD"]
+EXIT_DEFAULT  = ["SOW", "BreakIce", "LPSY", "UTAD"]
 
 with tab_run:
     if not data_ready:
@@ -150,14 +150,22 @@ with tab_run:
                     ).fetchall()
                     signals = [dict(r) for r in rows]
 
-                if not signals:
-                    st.warning("选定时间段内无威科夫信号。建议先在 Analysis 页对该标的运行分析以生成信号。")
-                    st.stop()
-
                 STOP_TYPE_MAP = {"ATR倍数": "atr", "固定%": "pct", "近期低点": "low"}
                 t0 = time.time()
                 engine = BacktestEngine(config)
                 engine.initial_capital = init_cap * 10_000
+
+                # 无落库信号时自动 walk-forward 重放检测，无需先跑 Analysis
+                if not signals:
+                    st.info("未找到历史落库信号，正在按日 walk-forward 生成信号…")
+                    min_bars = int(config.get("backtest", {}).get("walkforward_min_bars", 60))
+                    signals = BacktestEngine.generate_signals_walkforward(
+                        df, config, min_bars=min_bars
+                    )
+                    if not signals:
+                        st.warning("Walk-forward 未能生成有效信号（数据可能过短）。")
+                        st.stop()
+
                 res = engine.run(
                     code, df, signals,
                     entry_signal_types=entry_sigs,

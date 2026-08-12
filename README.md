@@ -76,26 +76,56 @@ ai:
 
 ## 💻 使用说明 (Usage)
 
-使用虚拟环境启动命令：
-source .venv/bin/activate && streamlit run ui/app.py
-
-启动 Streamlit 交互式界面：
-
+### 本机启动
 ```bash
+pip install -r requirements.txt
+# 配置 Tushare / DeepSeek（Settings 页或 .env）
 streamlit run ui/app.py
 ```
+浏览器打开 `http://localhost:8501`：Settings 添加自选股 → Scanner 扫描 → Analysis / Diagnostics 查看。
 
-终端执行完毕后，通常您的默认浏览器会自动打开 `http://localhost:8501`。
-你可以通过主界面的 **Settings (设置)** 录入你要监控并分析的标的代码 (例：`000001.SZ`, `600519.SH`)，然后切换到 **Scanner (扫描)** 一键执行分析管线。
+### Docker 一键启动
+```bash
+# 可选：准备 .env（TUSHARE_TOKEN / DEEPSEEK_API_KEY / TELEGRAM_*）
+docker compose up -d --build
+# UI: http://localhost:8501
+
+# 盘后扫描 + 告警（一次性）
+docker compose --profile scanner run --rm scanner
+```
+
+### 盘后告警 CLI
+```bash
+python main.py scan-alert
+```
+告警写入 `logs/alerts_YYYY-MM-DD.log`；配置 Telegram 后可推送到手机（Settings → 告警）。
 
 ---
 
 ## 🧪 单元测试 (Testing)
 
-项目内嵌针对交易引擎信号捕捉和风控机制的测试文件：
 ```bash
-pytest tests/
+pytest tests/ -v
 ```
+
+CI（GitHub Actions）会在 push / PR 时自动跑测试。
+
+### 近期可信度加固
+* 真实周线 MTF（不再复用日线阶段）
+* 九大检验 / 供需评分接入 P&F、支撑测试、相对强度、北向、Weis/通道
+* 反面证据多 bar 上下文（Spring 失败、SC 破位等）
+* 实现 `BreakIce` 派发链末端信号
+* 回测支持 walk-forward 按日重放信号；优化器参数与引擎对齐
+* 证伪冷却状态持久化；`portfolio_value` / 可配置 Tushare API 地址
+* Settings 可写关键配置；基准指数/交易日历自动同步；Analysis 单次管线对比规则与 AI
+* Docker Compose 一键启动；盘后告警（local / Telegram）+ 冷却；Diagnostics 诊断页
+
+### 规划中（文档曾提及，尚未实现）
+以下能力出现在早期设计文档中，**当前代码未实现**，请勿当作已上线功能：
+* LightGBM 阶段分类、DeadCorner / Shakeout / SOT / EvR 等扩展信号
+* 60 分钟线完整 MTF、自动实盘下单、Discord 告警
+
+详见 `doc/ROADMAP.md`。
 
 ---
 

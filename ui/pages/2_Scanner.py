@@ -1,5 +1,5 @@
 """
-ui/pages/2_Scanner.py
+ui/pages/2_Scanner.py — 全量扫描 + 告警
 """
 import streamlit as st
 import sys
@@ -9,12 +9,28 @@ import pandas as pd
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
-from main import daily_analysis_pipeline, storage, collector
+from main import (
+    daily_analysis_pipeline, storage, collector, config,
+    trading_calendar, STALE_TRADING_GAPS,
+    alert_dispatcher,
+)
+from alerts.notifier import build_alerts_from_scan
 from ui.components.glossary import tip, md_tip
+from ui.components.translations import CN
 
 st.set_page_config(page_title="Scanner - WyckoffPro", page_icon="🔍")
 st.title("🔍 每日信号扫描")
-st.write("点击按钮，系统将自动依次扫描所有自选股，拉取最新数据，执行信号检测及AI证伪。")
+st.write("扫描自选股：同步数据 → 分析管线 → 按规则发送告警（本地日志 / Telegram）。")
+
+send_alerts = st.checkbox(
+    "扫描后发送告警",
+    value=bool(config.get("alerts", {}).get("enabled", True)),
+    help="冷却期内同一标的同类告警不会重复发送",
+)
+ai_on = st.checkbox(
+    "启用 AI 证伪（较慢，需 API）",
+    value=bool(config.get("ai", {}).get("enabled", False)),
+)
 
 if st.button("🚀 开始全量扫描 (Daily Pipeline)", type="primary"):
     wl = storage.get_watchlist()
@@ -23,25 +39,25 @@ if st.button("🚀 开始全量扫描 (Daily Pipeline)", type="primary"):
     else:
         progress_bar = st.progress(0)
         status_text = st.empty()
-        
+
         results = []
+        pending_alerts = []
         for i, w in enumerate(wl):
             code = w["stock_code"]
             name = w.get("stock_name", "")
             status_text.text(f"正在扫描: {code} {name} ... ({i+1}/{len(wl)})")
-            
+
             try:
-                # 数据新鲜度检查与同步
                 _raw = storage.get_latest_date(code, "daily")
-                _days = 9999
-                _ldt  = None
+                _gap = 9999
+                _ldt = None
                 if _raw:
                     try:
-                        _ldt  = pd.to_datetime(str(_raw))
-                        _days = (date.today() - _ldt.date()).days
+                        _ldt = pd.to_datetime(str(_raw))
+                        _gap = trading_calendar.trading_days_since(_ldt)
                     except Exception:
                         pass
-                if _days > 3:
+                if _ldt is None or _gap >= STALE_TRADING_GAPS.get("daily", 1):
                     _sf = ((_ldt + timedelta(days=1)).strftime("%Y%m%d")
                            if _ldt else (date.today() - timedelta(days=730)).strftime("%Y%m%d"))
                     _dfn = collector.fetch_klines(code, "daily", _sf)
@@ -49,60 +65,61 @@ if st.button("🚀 开始全量扫描 (Daily Pipeline)", type="primary"):
                         storage.save_klines(code, _dfn, "daily")
                         status_text.text(f"已同步 {code} 新增 {len(_dfn)} 条，继续分析…")
 
-                # 运行全量分析 pipeline
-                res = asyncio.run(daily_analysis_pipeline(code))
+                res = asyncio.run(
+                    daily_analysis_pipeline(code, ai_enabled=ai_on, compare_rule=True)
+                )
                 if "error" in res:
                     st.error(f"{code} 扫描失败: {res['error']}")
                 else:
                     results.append(res)
+                    pending_alerts.extend(build_alerts_from_scan(res, config, stock_name=name))
             except Exception as e:
                 st.error(f"{code} 发生异常: {e}")
-                
+
             progress_bar.progress((i + 1) / len(wl))
-            
+
         status_text.text("扫描完成！")
-        st.success("所有自选股已扫描完毕。")
-        
-        # 显示结果概览
+        st.success(f"扫描完毕：{len(results)} / {len(wl)} 只成功。")
+
+        if send_alerts and pending_alerts:
+            sent = alert_dispatcher.dispatch(pending_alerts)
+            st.info(f"📢 告警候选 {len(pending_alerts)} 条，实际发送 {len(sent)} 条（其余在冷却中或通道未配置）")
+            if sent:
+                for a in sent:
+                    st.write(f"- {a.get('stock_code')} {a.get('title')}")
+        elif send_alerts:
+            st.caption("本次无符合条件的告警。")
+
         if results:
             st.subheader("今日扫描信号概览")
             for r in results:
                 code = r["stock_code"]
-                # 尝试获取名称
-                name = ""
-                for w in wl:
-                    if w["stock_code"] == code:
-                        name = w.get("stock_name", "")
-                        break
-                
+                name = next((w.get("stock_name", "") for w in wl if w["stock_code"] == code), "")
                 advice = r.get("advice", {}).get("advice_type", "WAIT")
                 conf = r.get("advice", {}).get("confidence", 0)
-                phase = r.get("phase", "UNKNOWN")
-                sigs = ", ".join([s["signal_type"] for s in r.get("signals", [])]) if r.get("signals") else "无"
                 meta = r.get("execution_meta", {})
                 duration = meta.get("total_duration", 0)
-                end_time = meta.get("end_time", "N/A")[-8:] # 只取时间部分
-                
-                with st.expander(f"[{code} {name}] 建议: {advice} ({conf}%) | 耗时: {duration}s | 完成: {end_time}"):
+                end_time = str(meta.get("end_time", "N/A"))[-8:]
+
+                with st.expander(
+                    f"[{code} {name}] 建议: {CN.advice(advice)} ({conf}%) | "
+                    f"耗时: {duration}s | 完成: {end_time}"
+                ):
                     if r.get("alerts"):
                         for alert in r.get("alerts"):
                             st.warning(f"⚠️ {alert.get('message')}")
-
-                    # 显示步骤详情
                     if meta.get("steps"):
-                        cols = st.columns(len(meta["steps"]))
-                        for j, step in enumerate(meta["steps"]):
-                            cols[j].caption(f"{step['name']}\n{step['duration']}s")
-
-                    # 显示检测到的信号（带术语解释）
+                        cols = st.columns(min(6, len(meta["steps"])))
+                        for j, step in enumerate(meta["steps"][:6]):
+                            cols[j].caption(f"{step.get('name')}\n{step.get('duration', 0)}s")
                     if r.get("signals"):
-                        sig_html = " &nbsp;|&nbsp; ".join(md_tip(s["signal_type"]) for s in r["signals"])
+                        sig_html = " &nbsp;|&nbsp; ".join(
+                            md_tip(s["signal_type"]) for s in r["signals"]
+                        )
                         st.markdown(f"**检测到的信号：** {sig_html}", unsafe_allow_html=True)
-
                     st.write(r.get("advice", {}).get("summary", ""))
 
-        # 信号术语词汇表
         with st.expander("📖 威科夫信号术语说明"):
-            signal_terms = ["SC", "AR", "ST", "Spring", "SOS", "SOW", "UT", "UTAD", "JOC", "LPSY", "VDB", "BC", "PSY"]
-            for term in signal_terms:
+            for term in ["SC", "AR", "ST", "Spring", "SOS", "SOW", "UT", "UTAD",
+                         "JOC", "BreakIce", "LPSY", "VDB", "BC", "PSY"]:
                 st.markdown(f"**{term}** — {tip(term)}")

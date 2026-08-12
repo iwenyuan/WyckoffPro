@@ -3,6 +3,7 @@ data/collector.py — 多源数据采集
 主数据源：Tushare；备用数据源：AkShare
 """
 from __future__ import annotations
+import os
 import time
 from datetime import datetime, timedelta
 from typing import Optional
@@ -34,14 +35,17 @@ class DataCollector:
         if self.tushare_token:
             try:
                 import tushare as ts
-                # 使用第三方中转代理
                 self._ts_pro = ts.pro_api(self.tushare_token)
-                self._ts_pro._DataApi__http_url = 'http://lianghua.nanyangqiankun.top'
-                
+                # 可选自定义 API 地址（代理）；未配置则走官方默认
+                api_url = self.config.get("tushare_api_url") or os.getenv("TUSHARE_API_URL")
+                if api_url:
+                    self._ts_pro._DataApi__http_url = api_url
+                    logger.info(f"Tushare 使用自定义 API: {api_url}")
+
                 # 测试连通性
                 self._ts_pro.trade_cal(exchange="SSE", start_date="20240101", end_date="20240102")
                 self._ts_available = True
-                logger.info("✅ Tushare 初始化成功（通过代理中转）")
+                logger.info("✅ Tushare 初始化成功")
             except Exception as e:
                 logger.warning(f"⚠️ Tushare 初始化失败：{e}，将降级到 AkShare")
 
@@ -162,6 +166,107 @@ class DataCollector:
             except Exception as e:
                 logger.warning(f"北向资金获取失败：{e}")
         return pd.DataFrame()
+
+    def fetch_index_daily(self, index_code: str = "000001.SH",
+                          start_date: str = None, end_date: str = None) -> pd.DataFrame:
+        """获取指数日线（相对强度基准）。Tushare 优先，AkShare 备用。"""
+        if not end_date:
+            end_date = datetime.now().strftime("%Y%m%d")
+        if not start_date:
+            start_date = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
+
+        if self._ts_available:
+            try:
+                df = self._ts_pro.index_daily(
+                    ts_code=index_code, start_date=start_date, end_date=end_date
+                )
+                if df is not None and not df.empty:
+                    df = df.rename(columns={"vol": "volume", "ts_code": "index_code"})
+                    df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+                    df["index_code"] = index_code
+                    cols = ["index_code", "trade_date", "open", "high", "low", "close",
+                            "volume", "amount", "pct_chg"]
+                    cols = [c for c in cols if c in df.columns]
+                    out = df[cols].rename(columns={"pct_chg": "pct_change"})
+                    return out.sort_values("trade_date").reset_index(drop=True)
+            except Exception as e:
+                logger.warning(f"Tushare 指数日线失败 {index_code}: {e}")
+
+        if self._ak_available:
+            try:
+                import akshare as ak
+                symbol = "sh000001" if index_code.endswith(".SH") else f"sz{index_code.split('.')[0]}"
+                if index_code == "000001.SH":
+                    symbol = "sh000001"
+                elif index_code == "399001.SZ":
+                    symbol = "sz399001"
+                df = ak.stock_zh_index_daily(symbol=symbol)
+                if df is not None and not df.empty:
+                    df = df.rename(columns={"date": "trade_date", "volume": "volume"})
+                    df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+                    start_n = pd.to_datetime(start_date).strftime("%Y-%m-%d")
+                    end_n = pd.to_datetime(end_date).strftime("%Y-%m-%d")
+                    df = df[(df["trade_date"] >= start_n) & (df["trade_date"] <= end_n)]
+                    df["index_code"] = index_code
+                    keep = [c for c in ["index_code", "trade_date", "open", "high", "low",
+                                        "close", "volume"] if c in df.columns]
+                    return df[keep].sort_values("trade_date").reset_index(drop=True)
+            except Exception as e:
+                logger.warning(f"AkShare 指数日线失败 {index_code}: {e}")
+        return pd.DataFrame()
+
+    def fetch_trade_calendar(self, start_date: str = None, end_date: str = None) -> pd.DataFrame:
+        """获取上交所交易日历（is_open=1）。"""
+        if not end_date:
+            end_date = datetime.now().strftime("%Y%m%d")
+        if not start_date:
+            start_date = (datetime.now() - timedelta(days=800)).strftime("%Y%m%d")
+
+        if self._ts_available:
+            try:
+                df = self._ts_pro.trade_cal(
+                    exchange="SSE", start_date=start_date, end_date=end_date, is_open="1"
+                )
+                if df is not None and not df.empty:
+                    df["cal_date"] = pd.to_datetime(df["cal_date"]).dt.strftime("%Y-%m-%d")
+                    df["is_open"] = 1
+                    return df[["cal_date", "is_open"]]
+            except Exception as e:
+                logger.warning(f"交易日历获取失败: {e}")
+        return pd.DataFrame()
+
+    def ensure_benchmark_and_calendar(self, benchmark: str = "000001.SH",
+                                      max_trading_gap: int = 1) -> dict:
+        """
+        确保基准指数与交易日历新鲜。供 pipeline / Settings 调用。
+        返回 {"index_rows": n, "calendar_rows": n, "index_latest": str|None}
+        """
+        from data.trading_calendar import TradingCalendar
+
+        result = {"index_rows": 0, "calendar_rows": 0, "index_latest": None}
+        cal = TradingCalendar(self.storage)
+
+        # 交易日历：本地过少则拉取
+        local_cal = self.storage.get_trade_dates() if self.storage else []
+        if len(local_cal) < 200:
+            df_cal = self.fetch_trade_calendar()
+            if not df_cal.empty:
+                result["calendar_rows"] = cal.refresh_from_df(df_cal)
+
+        # 指数：按交易日缺口补数
+        latest = self.storage.get_latest_index_date(benchmark) if self.storage else None
+        if cal.is_stale(latest, max_trading_gap=max_trading_gap) or not latest:
+            if latest:
+                start = (pd.to_datetime(latest) + timedelta(days=1)).strftime("%Y%m%d")
+            else:
+                start = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
+            df_idx = self.fetch_index_daily(benchmark, start_date=start)
+            if not df_idx.empty and self.storage:
+                result["index_rows"] = self.storage.save_index_daily(benchmark, df_idx)
+        result["index_latest"] = (
+            self.storage.get_latest_index_date(benchmark) if self.storage else None
+        )
+        return result
 
     # ─── Tushare 私有方法 ───
     def _fetch_tushare(self, stock_code: str, timeframe: str, start_date: str, end_date: str) -> pd.DataFrame:

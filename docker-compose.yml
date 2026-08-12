@@ -1,0 +1,42 @@
+services:
+  wyckoffpro:
+    build: .
+    image: wyckoffpro:latest
+    container_name: wyckoffpro
+    ports:
+      - "8501:8501"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TUSHARE_TOKEN=${TUSHARE_TOKEN:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - TUSHARE_API_URL=${TUSHARE_API_URL:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./config/default.yaml:/app/config/default.yaml
+      - ./.env:/app/.env:ro
+    restart: unless-stopped
+
+  # 可选：盘后扫描 + 告警（默认不随 up 启动，用 profile）
+  scanner:
+    image: wyckoffpro:latest
+    build: .
+    profiles: ["scanner"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TUSHARE_TOKEN=${TUSHARE_TOKEN:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./config/default.yaml:/app/config/default.yaml
+    entrypoint: ["scripts/docker-entrypoint.sh"]
+    command: ["scan-alert"]

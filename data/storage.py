@@ -56,6 +56,20 @@ class DataStorage:
                     logger.info(f"Schema迁移：{table}.{col} 已添加")
                 except Exception:
                     pass  # 列已存在，忽略
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS system_kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS trade_calendar (
+                    cal_date TEXT PRIMARY KEY,
+                    is_open INTEGER DEFAULT 1,
+                    exchange TEXT DEFAULT 'SSE'
+                )
+            """)
 
     def _migrate_date_format(self):
         """将所有表中 YYYYMMDD 格式日期迁移为 YYYY-MM-DD，并清理重复日期行。
@@ -658,7 +672,108 @@ class DataStorage:
                 "SELECT * FROM north_flow ORDER BY trade_date DESC LIMIT ?",
                 conn, params=(days,)
             )
+        if df.empty:
+            return df
+        df = self._normalize_date_col(df)
         return df.sort_values("trade_date").reset_index(drop=True)
+
+    def get_index_daily(self, index_code: str = "000001.SH",
+                        limit: int = 60) -> pd.DataFrame:
+        """获取指数日线（用于相对强度）。"""
+        with self._get_conn() as conn:
+            df = pd.read_sql(
+                "SELECT * FROM index_daily WHERE index_code=? ORDER BY trade_date DESC LIMIT ?",
+                conn, params=(index_code, limit * 2),
+            )
+        if df.empty:
+            return df
+        df = self._normalize_date_col(df)
+        df = df.sort_values("trade_date").drop_duplicates("trade_date").reset_index(drop=True)
+        return df.tail(limit).reset_index(drop=True)
+
+    def save_index_daily(self, index_code: str, df: pd.DataFrame) -> int:
+        """保存指数日线。"""
+        if df is None or df.empty:
+            return 0
+        out = df.copy()
+        if "index_code" not in out.columns:
+            out["index_code"] = index_code
+        out = self._normalize_date_col(out)
+        keep = [c for c in ["index_code", "trade_date", "open", "high", "low",
+                            "close", "volume", "amount", "pct_change"] if c in out.columns]
+        out = out[keep].drop_duplicates(subset=["index_code", "trade_date"])
+        with self._get_conn() as conn:
+            out.to_sql("index_daily", conn, if_exists="append", index=False,
+                       method=self._upsert_method("index_daily"))
+        return len(out)
+
+    def get_latest_index_date(self, index_code: str = "000001.SH") -> Optional[str]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT MAX(trade_date) as d FROM index_daily WHERE index_code=?",
+                (index_code,),
+            ).fetchone()
+        raw = row["d"] if row else None
+        if not raw:
+            return None
+        try:
+            return pd.to_datetime(str(raw)).strftime("%Y-%m-%d")
+        except Exception:
+            return raw
+
+    def save_trade_calendar(self, df: pd.DataFrame) -> int:
+        """保存交易日历。接受 cal_date+is_open 或 trade_date。"""
+        if df is None or df.empty:
+            return 0
+        out = df.copy()
+        if "cal_date" not in out.columns and "trade_date" in out.columns:
+            out = out.rename(columns={"trade_date": "cal_date"})
+        if "is_open" not in out.columns:
+            out["is_open"] = 1
+        out["cal_date"] = pd.to_datetime(out["cal_date"].astype(str)).dt.strftime("%Y-%m-%d")
+        out = out[out["is_open"].astype(int) == 1][["cal_date"]].drop_duplicates()
+        out["is_open"] = 1
+        out["exchange"] = "SSE"
+        with self._get_conn() as conn:
+            out.to_sql("trade_calendar", conn, if_exists="append", index=False,
+                       method=self._upsert_method("trade_calendar"))
+        return len(out)
+
+    def get_trade_dates(self, start: str = None, end: str = None) -> list:
+        sql = "SELECT cal_date FROM trade_calendar WHERE is_open=1"
+        params = []
+        if start:
+            sql += " AND cal_date>=?"
+            params.append(pd.to_datetime(str(start)).strftime("%Y-%m-%d"))
+        if end:
+            sql += " AND cal_date<=?"
+            params.append(pd.to_datetime(str(end)).strftime("%Y-%m-%d"))
+        sql += " ORDER BY cal_date"
+        with self._get_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [r["cal_date"] for r in rows]
+
+    def set_kv(self, key: str, value) -> None:
+        """持久化简单 KV（JSON 可序列化对象）。"""
+        payload = json.dumps(value, ensure_ascii=False)
+        with self._get_conn() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO system_kv(key, value, updated_at)
+                   VALUES (?, ?, ?)""",
+                (key, payload, datetime.now().isoformat()),
+            )
+
+    def get_kv(self, key: str, default=None):
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM system_kv WHERE key=?", (key,)
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
 
     # ─── 通用 ───
     @staticmethod

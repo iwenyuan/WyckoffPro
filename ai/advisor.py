@@ -238,12 +238,13 @@ class AIAdvisor:
 
 
 def build_quant_scores(phase_state, chain, nine_tests_result: tuple,
-                       sd_score: float, mtf_alignment, ce_result: dict) -> QuantScores:
+                       sd_score: float, mtf_alignment, ce_result: dict,
+                       relative_strength: float = None,
+                       relative_strength_available: bool = False) -> QuantScores:
     """从各模块结果汇总量化评分"""
     qs = QuantScores()
 
     # 阶段得分 /25
-    from engine.phase_fsm import PHASES
     phase_code = getattr(phase_state, "phase_code", "UNKNOWN")
     phase_direction = {"ACC-C": 20, "ACC-D": 25, "ACC-B": 15, "ACC-E": 22,
                        "MKU": 20, "ACC-A": 10}.get(phase_code, 5)
@@ -259,8 +260,12 @@ def build_quant_scores(phase_state, chain, nine_tests_result: tuple,
     # 供需 /10
     qs.sd_score_10 = round((sd_score + 100) / 200 * 10, 1)  # -100~+100 → 0~10
 
-    # 大盘共振 /30（暂时用MTF alignment粗代）
-    qs.market_alignment = min(30.0, qs.mtf_score * 2)
+    # 大盘共振 /30：优先用相对强度；无指数数据时回退到 MTF（并降权）
+    if relative_strength_available and relative_strength is not None:
+        # rs=1.0 → 15分中性；rs≥1.15 → 满分附近；rs≤0.9 → 偏低
+        qs.market_alignment = round(max(0.0, min(30.0, (float(relative_strength) - 0.85) / 0.30 * 30)), 1)
+    else:
+        qs.market_alignment = min(15.0, qs.mtf_score)  # 无大盘数据时不虚报满分
 
     # 九大检验
     if nine_tests_result:

@@ -11,7 +11,7 @@ from plotly.subplots import make_subplots
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
-from main import storage, collector, daily_analysis_pipeline, channel_analyzer, pnf_analyzer
+from main import storage, collector, daily_analysis_pipeline, channel_analyzer, pnf_analyzer, trading_calendar, STALE_TRADING_GAPS
 from ui.components.glossary import tip, md_tip
 from ui.components.kline_chart import render_kline_chart
 from ui.components.pnf_chart import render_pnf_chart
@@ -61,25 +61,26 @@ with col_end:
         key=f"analysis_end_{tf_label}", label_visibility="collapsed",
     )
 
-# ── 刷新分析：运行 pipeline ─────────────────────────────────────────────
+# ── 刷新分析：单次 pipeline（规则+AI 同趟，避免双跑改写状态）────────────
 if force_run:
-    # ── Step 1: 数据新鲜度检查 & 显式同步（UI 层，可见反馈）──
-    STALE_THRESHOLDS = {"daily": 3, "weekly": 10, "monthly": 35}
-    _stale_days = STALE_THRESHOLDS.get(analysis_tf, 3)
+    # ── Step 1: 交易日新鲜度检查 & 显式同步（UI 层，可见反馈）──
+    _stale_gap = STALE_TRADING_GAPS.get(analysis_tf, 1)
     _latest_raw = storage.get_latest_date(stock_code, analysis_tf)
     _latest_dt  = None
-    _days_old   = 9999
+    _trading_gap = 9999
     if _latest_raw:
         try:
             _latest_dt = pd.to_datetime(str(_latest_raw))
-            _days_old  = (date.today() - _latest_dt.date()).days
+            _trading_gap = trading_calendar.trading_days_since(_latest_dt)
         except Exception:
             pass
 
     _sync_placeholder = st.empty()
-    if _days_old > _stale_days:
+    if _latest_dt is None or _trading_gap >= _stale_gap:
         _date_str = str(_latest_dt.date()) if _latest_dt else "未知"
-        _sync_placeholder.info(f"📡 **{stock_code}** 数据截至 {_date_str}（距今 {_days_old} 天），正在同步最新数据…")
+        _sync_placeholder.info(
+            f"📡 **{stock_code}** 数据截至 {_date_str}（交易日缺口 {_trading_gap}），正在同步…"
+        )
         _start_fetch = ((_latest_dt + timedelta(days=1)).strftime("%Y%m%d")
                         if _latest_dt else
                         (date.today() - timedelta(days=730)).strftime("%Y%m%d"))
@@ -92,39 +93,43 @@ if force_run:
                     f"✅ 数据同步完成：新增 **{len(_df_new)}** 条，最新交易日 **{_new_latest}**"
                 )
             else:
-                _sync_placeholder.warning("⚠️ 数据源未返回新数据（可能是非交易日或数据源限流），继续使用已有数据分析")
+                _sync_placeholder.warning("⚠️ 数据源未返回新数据（可能是非交易日或限流），继续使用已有数据")
         except Exception as _se:
             _sync_placeholder.error(f"❌ 数据同步失败：{_se}")
     else:
         _sync_placeholder.success(
-            f"✅ 数据已是最新（最新交易日 {_latest_dt.date() if _latest_dt else '—'}，距今 {_days_old} 天）"
+            f"✅ 数据已是最新（最新交易日 {_latest_dt.date() if _latest_dt else '—'}，"
+            f"交易日缺口 {_trading_gap}）"
         )
 
-    # ── Step 2a: 纯规则分析（快速）──
-    with st.spinner("📐 运行纯规则分析…"):
+    # ── Step 2: 单次管线 — 同时产出规则视图与 AI 建议 ──
+    with st.spinner("🔬 运行分析（规则 + AI 证伪，单次状态推进）…"):
         try:
-            res_rule = asyncio.run(daily_analysis_pipeline(stock_code, analysis_tf, ai_enabled=False))
-            if "error" in res_rule:
-                st.error(res_rule["error"]); st.stop()
+            res = asyncio.run(
+                daily_analysis_pipeline(
+                    stock_code, analysis_tf, ai_enabled=True, compare_rule=True
+                )
+            )
+            if "error" in res:
+                st.error(res["error"]); st.stop()
+
+            # 规则视图：优先用同趟冻结的 rule_view
+            res_rule = res.get("rule_view") or {
+                **{k: res.get(k) for k in (
+                    "stock_code", "trade_date", "phase", "phase_confidence",
+                    "signals", "chain_completion", "sd_score", "counter_score",
+                    "alert_level", "nine_tests_passed", "quant_total",
+                )},
+                "advice": res.get("advice_rule") or res.get("advice"),
+                "ai_enabled": False,
+            }
             st.session_state[f"res_rule_{stock_code}"] = res_rule
+            st.session_state[f"res_ai_{stock_code}"] = res
+            st.session_state[f"exec_meta_{stock_code}"] = res.get("execution_meta", {})
         except Exception as e:
-            st.error(f"规则分析异常: {e}"); st.stop()
+            st.error(f"分析异常: {e}"); st.stop()
 
-    # ── Step 2b: AI 增强分析（较慢）──
-    with st.spinner("🤖 运行 AI 证伪增强分析（需联网，请稍候）…"):
-        try:
-            res_ai = asyncio.run(daily_analysis_pipeline(stock_code, analysis_tf, ai_enabled=True))
-            if "error" in res_ai:
-                st.warning(f"AI分析异常，仅展示规则结果：{res_ai['error']}")
-                res_ai = None
-            else:
-                st.session_state[f"res_ai_{stock_code}"] = res_ai
-                st.session_state[f"exec_meta_{stock_code}"] = res_ai.get("execution_meta", {})
-        except Exception as e:
-            st.warning(f"AI分析异常，仅展示规则结果：{e}")
-            res_ai = None
-
-    st.success("分析完成。")
+    st.success("分析完成（规则与 AI 对比来自同一次运行，未重复改写阶段状态）。")
 
 # ── 从 DB 加载最新数据 ──────────────────────────────────────────────────
 df      = storage.get_klines(stock_code, analysis_tf,

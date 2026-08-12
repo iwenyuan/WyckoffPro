@@ -2,15 +2,17 @@
 ai/falsification_scheduler.py — 证伪调度器（硬化/冷却机制）
 连续3次证伪FAILED → 冷却30交易日（防止浪费Token）。
 但 ORANGE_ALERT/用户手动/阶段转换可绕过。
+状态持久化到 SQLite system_kv，进程重启不丢失。
 参考文档 2.4.5 节。
 """
 from __future__ import annotations
 from datetime import datetime, timedelta
-from typing import Dict, List
+from typing import Dict, List, Optional
 from loguru import logger
 
 
 BYPASS_TRIGGERS = {"ORANGE_ALERT", "RED_ALERT", "USER_MANUAL", "PHASE_TRANSITION"}
+KV_KEY = "falsification_scheduler_state"
 
 
 def _trading_days_since(date_str: str) -> int:
@@ -29,25 +31,42 @@ class FalsificationScheduler:
     跟踪每只股票的历史证伪结果，实现冷却机制。
     """
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, storage=None):
         cfg = config.get("ai", {}).get("falsification", {})
         self.hardening_consecutive = cfg.get("hardening_consecutive", 3)
         self.cooldown_days = cfg.get("hardening_cooldown_days", 30)
+        self.storage = storage
         self._history: Dict[str, List[str]] = {}
         self._last_date: Dict[str, str] = {}
         self._cooldown_until: Dict[str, str] = {}
+        self._load()
+
+    def _load(self):
+        if not self.storage:
+            return
+        data = self.storage.get_kv(KV_KEY, {}) or {}
+        self._history = data.get("history", {}) or {}
+        self._last_date = data.get("last_date", {}) or {}
+        self._cooldown_until = data.get("cooldown_until", {}) or {}
+
+    def _persist(self):
+        if not self.storage:
+            return
+        self.storage.set_kv(KV_KEY, {
+            "history": self._history,
+            "last_date": self._last_date,
+            "cooldown_until": self._cooldown_until,
+        })
 
     def should_falsify(self, stock_code: str, trigger_type: str) -> bool:
         """
         判断是否应该执行证伪。
         trigger_type: 'DAILY' / 'ORANGE_ALERT' / 'USER_MANUAL' / 'PHASE_TRANSITION'
         """
-        # 绕过触发器始终执行
         if trigger_type in BYPASS_TRIGGERS:
             logger.debug(f"[{stock_code}] 证伪触发器({trigger_type})绕过冷却")
             return True
 
-        # 检查是否在冷却期
         cooldown_until = self._cooldown_until.get(stock_code, "")
         if cooldown_until:
             try:
@@ -57,20 +76,22 @@ class FalsificationScheduler:
                     logger.debug(f"[{stock_code}] 证伪冷却中，还剩{days_left}天")
                     return False
                 else:
-                    # 冷却期已过
                     del self._cooldown_until[stock_code]
+                    self._persist()
             except Exception:
                 pass
 
-        # 检查连续FAILED冷却
         recent = self._history.get(stock_code, [])[-self.hardening_consecutive:]
         if len(recent) == self.hardening_consecutive and all(r == "FAILED" for r in recent):
             last = self._last_date.get(stock_code, "")
             if last and _trading_days_since(last) < self.cooldown_days:
-                logger.info(f"[{stock_code}] 连续{self.hardening_consecutive}次证伪FAILED，进入冷却期（{self.cooldown_days}日）")
-                # 设置冷却期结束日期
+                logger.info(
+                    f"[{stock_code}] 连续{self.hardening_consecutive}次证伪FAILED，"
+                    f"进入冷却期（{self.cooldown_days}日）"
+                )
                 cooldown_end = (datetime.now() + timedelta(days=self.cooldown_days * 7 // 5)).isoformat()
                 self._cooldown_until[stock_code] = cooldown_end
+                self._persist()
                 return False
 
         return True
@@ -81,9 +102,9 @@ class FalsificationScheduler:
             self._history[stock_code] = []
         self._history[stock_code].append(result)
         self._last_date[stock_code] = datetime.now().isoformat()
-        # 只保留最近10条
         if len(self._history[stock_code]) > 10:
             self._history[stock_code] = self._history[stock_code][-10:]
+        self._persist()
 
     def get_history(self, stock_code: str) -> List[str]:
         return self._history.get(stock_code, [])
@@ -92,6 +113,8 @@ class FalsificationScheduler:
         """手动清除冷却（用于用户强制触发）"""
         self._cooldown_until.pop(stock_code, None)
         self._history.pop(stock_code, None)
+        self._last_date.pop(stock_code, None)
+        self._persist()
         logger.info(f"[{stock_code}] 证伪调度器已重置")
 
     def get_status(self, stock_code: str) -> dict:
