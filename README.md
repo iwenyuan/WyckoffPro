@@ -105,6 +105,15 @@ CI（GitHub Actions）会在 push / PR 时自动跑测试。
 * 实现 `BreakIce` 派发链末端信号
 * 回测支持 walk-forward 按日重放信号；优化器参数与引擎对齐
 * 证伪冷却状态持久化；`portfolio_value` / 可配置 Tushare API 地址
+* Settings 可写关键配置；基准指数/交易日历自动同步；Analysis 单次管线对比规则与 AI
+
+### 规划中（文档曾提及，尚未实现）
+以下能力出现在早期设计文档中，**当前代码未实现**，请勿当作已上线功能：
+* LightGBM 阶段分类、DeadCorner / Shakeout / SOT / EvR 等扩展信号
+* 60 分钟线完整 MTF、自动实盘下单
+* Telegram/Discord 告警、Docker 一键部署（产品体验下一阶段）
+
+详见 `doc/ROADMAP.md`。
 
 ---
 

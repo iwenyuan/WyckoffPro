@@ -70,6 +70,7 @@ from trade.risk_manager import RiskManager
 from trade.plan_generator import TradePlanGenerator
 from trade.position_tracker import PositionTracker
 from data.tushare_hub import TushareHub
+from data.trading_calendar import TradingCalendar
 
 
 # ─── 单例初始化 ───
@@ -87,6 +88,7 @@ weis = WeisWave()
 channel_analyzer = ChannelAnalyzer()
 pnf_analyzer = PnFAnalyzer()
 mtf_analyzer = MTFAnalyzer()
+trading_calendar = TradingCalendar(storage)
 
 llm = LLMClient(config)
 falsification_engine = FalsificationEngine(llm, config)
@@ -102,13 +104,20 @@ tushare_hub = TushareHub(
     db_path=config["data"].get("db_path", "data/wyckoffpro.db"),
 )
 
+# 各周期允许的最大交易日缺口（超过则自动补数）
+STALE_TRADING_GAPS = {"daily": 1, "weekly": 5, "monthly": 20}
+
 
 
 
 async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
-                                   ai_enabled: bool = True) -> dict:
+                                   ai_enabled: bool = True,
+                                   compare_rule: bool = True) -> dict:
     """
     每日收盘后对单只股票的完整分析流程。
+
+    compare_rule=True（默认）时，在同一次状态推进中同时产出规则建议与 AI 建议，
+    避免 Analysis 页双跑 pipeline 导致 FSM/CE 被重复改写。
     """
     start_time = time.time()
     execution_meta = {
@@ -118,25 +127,26 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     
     logger.info(f"═══ 开始分析 {stock_code} ({timeframe}) ═══")
 
-    # ── L1: 数据获取（含新鲜度检查与自动增量更新）──
-    # 各周期允许的最大数据缺口天数（超过则自动补数）
-    STALE_DAYS = {"daily": 3, "weekly": 10, "monthly": 35}
-    stale_threshold = STALE_DAYS.get(timeframe, 3)
-
+    # ── L1: 数据获取（按交易日缺口判断新鲜度）──
+    stale_gap = STALE_TRADING_GAPS.get(timeframe, 1)
     latest_date = storage.get_latest_date(stock_code, timeframe)
-    days_old = 9999
     latest_dt = None
+    trading_gap = 9999
     if latest_date:
         try:
-            latest_dt = pd.to_datetime(str(latest_date))   # 兼容 YYYY-MM-DD 和 YYYYMMDD
-            days_old = (datetime.now() - latest_dt).days
+            latest_dt = pd.to_datetime(str(latest_date))
+            trading_gap = trading_calendar.trading_days_since(latest_dt)
         except Exception as _e:
             logger.warning(f"{stock_code} 日期解析失败: {latest_date!r} → {_e}")
 
-    if days_old > stale_threshold:
+    need_sync = (latest_dt is None) or (trading_gap >= stale_gap)
+    if need_sync:
         if latest_dt is not None:
             start_fetch = (latest_dt + timedelta(days=1)).strftime("%Y%m%d")
-            logger.info(f"{stock_code} [{timeframe}] 数据截至 {latest_dt.date()}，距今 {days_old} 天，增量补数 from {start_fetch}...")
+            logger.info(
+                f"{stock_code} [{timeframe}] 数据截至 {latest_dt.date()}，"
+                f"交易日缺口 {trading_gap}（阈值≥{stale_gap}），增量补数 from {start_fetch}..."
+            )
         else:
             logger.warning(f"{stock_code} [{timeframe}] 无本地数据，全量拉取...")
             years = config.get("data", {}).get("history_years", 2)
@@ -160,6 +170,7 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
             "timestamp": datetime.now().strftime("%H:%M:%S"),
             "duration": 0.01,
             "source": "SQLite",
+            "trading_gap": trading_gap,
         })
 
     # 威科夫分析取最近250根K线（约1年交易日）
@@ -232,8 +243,22 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     pnf_chart = pnf_analyzer.build(df)
     pnf_targets = pnf_analyzer.get_targets(pnf_chart)
 
-    # ── L1: 相对强度（个股 vs 基准指数）──
+    # ── L1: 相对强度（自动补齐基准指数 + 交易日历）──
     bench = config.get("data", {}).get("benchmark_index", DEFAULT_BENCHMARK)
+    try:
+        sync_meta = await asyncio.to_thread(
+            collector.ensure_benchmark_and_calendar, bench, 1
+        )
+        if sync_meta.get("index_rows") or sync_meta.get("calendar_rows"):
+            execution_meta["steps"].append({
+                "name": "Benchmark/Calendar Sync",
+                "index_rows": sync_meta.get("index_rows", 0),
+                "calendar_rows": sync_meta.get("calendar_rows", 0),
+                "index_latest": sync_meta.get("index_latest"),
+            })
+            trading_calendar._days = None  # 刷新缓存
+    except Exception as e:
+        logger.warning(f"基准指数/交易日历同步失败: {e}")
     index_df = storage.get_index_daily(bench, limit=80)
     rs = calc_relative_strength(df, index_df, lookback=20)
     context["relative_strength"] = rs if rs is not None else 0.0
@@ -269,6 +294,36 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
             current_price=float(df.iloc[-1].get("close", 0))
         )
 
+    # ── 始终先生成规则建议（同一次状态，避免双跑）──
+    adj_rule = {
+        "phase_confidence_delta": 0, "counter_evidence_delta": 0,
+        "advice_gate": "PASS", "alerts": [],
+        "phase_falsification_summary": "规则引擎",
+    }
+    advice_rule = advisor._rule_based_advice(stock_code, qs, adj_rule, user_ctx, channel, pnf_targets)
+    advice_rule["generated_by"] = "RULE_ENGINE"
+    advice_rule["alerts"] = []
+    execution_meta["steps"].append({"name": "Rule Engine Advice", "duration": 0, "source": "rules"})
+
+    # 规则视角快照（AI 调整状态前冻结）
+    rule_view = {
+        "stock_code": stock_code,
+        "trade_date": str(df.iloc[-1].get("trade_date", "")),
+        "phase": getattr(phase_state, "phase_code", "UNKNOWN"),
+        "phase_confidence": getattr(phase_state, "confidence", 0),
+        "signals": [s.to_dict() for s in signals],
+        "chain_completion": getattr(chain, "completion_pct", 0) if chain else 0,
+        "sd_score": sd_score,
+        "counter_score": ce_result.get("score", 0),
+        "alert_level": ce_result.get("alert_level", "NONE"),
+        "nine_tests_passed": nine_result[1] if nine_result else 0,
+        "quant_total": qs.total,
+        "advice": advice_rule,
+        "ai_enabled": False,
+        "falsification_summary": None,
+    }
+
+    falsification_summary = None
     if ai_enabled:
         # ── L2-F: 信号证伪（Prompt B）──
         signal_falsifications = {}
@@ -278,8 +333,6 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
         for sig in signals:
             should_falsi = (sig.likelihood >= falsi_min_lik or sig.signal_type in critical_types)
             if should_falsi and falsification_scheduler.should_falsify(stock_code, "DAILY"):
-                sig_dict = sig.to_dict()
-                sig_dict["original_likelihood"] = sig.likelihood
                 _r = falsification_engine.falsify_signal(stock_code, sig, df, phase_state, context)
                 execution_meta["steps"].append({
                     "name": f"Signal Falsify ({sig.signal_type})",
@@ -307,7 +360,7 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
         )
         execution_meta["steps"].append({"name": "Narrative Check", **llm.last_call_metrics})
 
-        # ── 聚合 & 应用调整 ──
+        # ── 聚合 & 应用调整（仅此一次改写状态）──
         adj = falsification_aggregator.process_results(
             stock_code, phase_falsification, signal_falsifications, narrative_check
         )
@@ -321,7 +374,6 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
 
         advice = advisor.generate_advice(stock_code, qs, adj, user_ctx, channel, pnf_targets)
 
-        # ── 保存证伪日志 ──
         if phase_falsification or signal_falsifications:
             storage.save_falsification_log({
                 "stock_code": stock_code,
@@ -332,7 +384,6 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
                 "token_used": llm.daily_used,
             })
 
-        # AI证伪摘要（用于UI展示）
         falsification_summary = {
             "signal_results": {k: v.get("falsification_result") for k, v in signal_falsifications.items()},
             "phase_result":   phase_falsification.get("falsification_result") if phase_falsification else None,
@@ -341,20 +392,19 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
             "ce_delta":       adj.get("counter_evidence_delta", 0),
             "gate":           adj.get("advice_gate", "PASS"),
         }
+        # AI 调整后的 CE 分数写入结果
+        ce_score_final = final_ce.score
+        ce_alert_final = final_ce.alert_level
+        phase_conf_final = getattr(phase_fsm.get_current_phase(stock_code, timeframe), "confidence",
+                                   getattr(phase_state, "confidence", 0))
     else:
-        # ── 纯规则模式：跳过所有 LLM 调用 ──
-        adj = {
-            "phase_confidence_delta": 0, "counter_evidence_delta": 0,
-            "advice_gate": "PASS", "alerts": [],
-            "phase_falsification_summary": "规则模式，未启用AI",
-        }
-        advice = advisor._rule_based_advice(stock_code, qs, adj, user_ctx, channel, pnf_targets)
-        advice["generated_by"] = "RULE_ENGINE"
-        advice["alerts"] = []
-        falsification_summary = None
-        execution_meta["steps"].append({"name": "Rule Engine Advice", "duration": 0, "source": "rules"})
+        adj = adj_rule
+        advice = advice_rule
+        ce_score_final = ce_result.get("score", 0)
+        ce_alert_final = ce_result.get("alert_level", "NONE")
+        phase_conf_final = getattr(phase_state, "confidence", 0)
 
-    # ── 保存建议（两种模式都存，用 ai_enabled 区分）──
+    # ── 保存建议 ──
     advice_id = storage.save_advice({
         "stock_code": stock_code,
         "advice_type": advice.get("advice_type", "WAIT"),
@@ -367,12 +417,11 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
         "valid_until": advice.get("valid_until", ""),
         "quant_score": qs.total,
         "nine_tests_passed": qs.nine_tests_passed,
-        "counter_evidence_score": round(ce_result.get("score", 0)),
+        "counter_evidence_score": round(ce_score_final),
         "falsification_gate": adj.get("advice_gate", "PASS"),
     })
     advice["id"] = advice_id
 
-    # ── 生成交易计划（仅 AI 模式或 BUY 类建议）──
     if ai_enabled or advice.get("advice_type") in ("BUY", "STRONG_BUY"):
         plan_gen.generate(
             stock_code=stock_code,
@@ -386,23 +435,21 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     execution_meta["end_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     execution_meta["total_duration"] = round(end_time - start_time, 2)
 
-    end_time = time.time()
-    execution_meta["end_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    execution_meta["total_duration"] = round(end_time - start_time, 2)
-
     result = {
         "stock_code": stock_code,
         "trade_date": str(df.iloc[-1].get("trade_date", "")),
         "phase": getattr(phase_state, "phase_code", "UNKNOWN"),
-        "phase_confidence": getattr(phase_state, "confidence", 0),
+        "phase_confidence": phase_conf_final,
         "signals": [s.to_dict() for s in signals],
         "chain_completion": getattr(chain, "completion_pct", 0) if chain else 0,
         "sd_score": sd_score,
-        "counter_score": ce_result.get("score", 0),
-        "alert_level": ce_result.get("alert_level", "NONE"),
+        "counter_score": ce_score_final,
+        "alert_level": ce_alert_final,
         "nine_tests_passed": nine_result[1] if nine_result else 0,
         "quant_total": qs.total,
         "advice": advice,
+        "advice_rule": advice_rule,
+        "rule_view": rule_view if compare_rule else None,
         "pnf_targets": pnf_targets,
         "execution_meta": execution_meta,
         "channel": {
@@ -417,7 +464,31 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
         "falsification_summary": falsification_summary,
     }
 
-    # ── 保存分析快照 ──
+    # 规则快照（始终存一份，便于 UI 对比）
+    if compare_rule:
+        storage.save_analysis_snapshot({
+            "stock_code":        stock_code,
+            "timeframe":         timeframe,
+            "trade_date":        rule_view["trade_date"],
+            "phase_code":        rule_view["phase"],
+            "phase_confidence":  rule_view["phase_confidence"],
+            "advice_type":       advice_rule.get("advice_type", "WAIT"),
+            "confidence":        advice_rule.get("confidence", 0),
+            "advice_id":         advice_id,
+            "quant_total":       rule_view["quant_total"],
+            "sd_score":          rule_view["sd_score"],
+            "counter_score":     rule_view["counter_score"],
+            "alert_level":       rule_view["alert_level"],
+            "nine_tests_passed": rule_view["nine_tests_passed"],
+            "chain_completion":  rule_view["chain_completion"],
+            "signals_json":      rule_view["signals"],
+            "start_time":        execution_meta.get("start_time"),
+            "total_duration":    execution_meta.get("total_duration"),
+            "steps_json":        [{"name": "Rule Engine Advice"}],
+            "ai_enabled":        0,
+        })
+
+    # 主结果快照（AI 或纯规则）
     storage.save_analysis_snapshot({
         "stock_code":        stock_code,
         "timeframe":         timeframe,
@@ -525,16 +596,16 @@ async def _ensure_htf_phase(stock_code: str, htf: str = "weekly"):
     确保更高时间框架阶段可用：必要时补数，并在该周期上跑轻量信号+FSM。
     不再把日线阶段伪装成周线。
     """
-    stale_days = {"weekly": 10, "monthly": 35}.get(htf, 10)
+    stale_gap = STALE_TRADING_GAPS.get(htf, 5)
     latest = storage.get_latest_date(stock_code, htf)
-    days_old = 9999
+    need_sync = True
     if latest:
         try:
-            days_old = (datetime.now() - pd.to_datetime(str(latest))).days
+            need_sync = trading_calendar.trading_days_since(latest) >= stale_gap
         except Exception:
-            days_old = 9999
+            need_sync = True
 
-    if days_old > stale_days:
+    if need_sync:
         years = config.get("data", {}).get("history_years", 2)
         start_fetch = (datetime.now() - timedelta(days=years * 365)).strftime("%Y%m%d")
         if latest:
