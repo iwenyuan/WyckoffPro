@@ -92,10 +92,19 @@ streamlit run ui/app.py
 
 ## 🧪 单元测试 (Testing)
 
-项目内嵌针对交易引擎信号捕捉和风控机制的测试文件：
 ```bash
-pytest tests/
+pytest tests/ -v
 ```
+
+CI（GitHub Actions）会在 push / PR 时自动跑测试。
+
+### 近期可信度加固
+* 真实周线 MTF（不再复用日线阶段）
+* 九大检验 / 供需评分接入 P&F、支撑测试、相对强度、北向、Weis/通道
+* 反面证据多 bar 上下文（Spring 失败、SC 破位等）
+* 实现 `BreakIce` 派发链末端信号
+* 回测支持 walk-forward 按日重放信号；优化器参数与引擎对齐
+* 证伪冷却状态持久化；`portfolio_value` / 可配置 Tushare API 地址
 
 ---
 

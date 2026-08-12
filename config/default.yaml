@@ -2,6 +2,9 @@ data:
   source: tushare             # 主数据源
   fallback_source: akshare    # 备用数据源
   tushare_token: "YOUR_TUSHARE_TOKEN_HERE"  # 请填写您的 Tushare token
+  # 可选：自定义 Tushare API 地址（代理）。留空则使用官方默认
+  tushare_api_url: ""
+  benchmark_index: "000001.SH"  # 相对强度基准（上证指数）
   history_years: 5
   update_schedule: "15:30"
   db_path: "data/wyckoffpro.db"
@@ -54,6 +57,11 @@ risk:
   max_total_risk_pct: 10.0
   min_rr_ratio: 3.0
   t1_overnight_premium: 0.005
+  portfolio_value: 1000000    # 账户总资产（元），用于自动仓位；0=跳过仓位计算
+
+backtest:
+  initial_capital: 100000
+  walkforward_min_bars: 60
 
 ai:
   enabled: true

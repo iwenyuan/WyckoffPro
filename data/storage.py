@@ -56,6 +56,13 @@ class DataStorage:
                     logger.info(f"Schema迁移：{table}.{col} 已添加")
                 except Exception:
                     pass  # 列已存在，忽略
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS system_kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TEXT
+                )
+            """)
 
     def _migrate_date_format(self):
         """将所有表中 YYYYMMDD 格式日期迁移为 YYYY-MM-DD，并清理重复日期行。
@@ -658,7 +665,46 @@ class DataStorage:
                 "SELECT * FROM north_flow ORDER BY trade_date DESC LIMIT ?",
                 conn, params=(days,)
             )
+        if df.empty:
+            return df
+        df = self._normalize_date_col(df)
         return df.sort_values("trade_date").reset_index(drop=True)
+
+    def get_index_daily(self, index_code: str = "000001.SH",
+                        limit: int = 60) -> pd.DataFrame:
+        """获取指数日线（用于相对强度）。"""
+        with self._get_conn() as conn:
+            df = pd.read_sql(
+                "SELECT * FROM index_daily WHERE index_code=? ORDER BY trade_date DESC LIMIT ?",
+                conn, params=(index_code, limit * 2),
+            )
+        if df.empty:
+            return df
+        df = self._normalize_date_col(df)
+        df = df.sort_values("trade_date").drop_duplicates("trade_date").reset_index(drop=True)
+        return df.tail(limit).reset_index(drop=True)
+
+    def set_kv(self, key: str, value) -> None:
+        """持久化简单 KV（JSON 可序列化对象）。"""
+        payload = json.dumps(value, ensure_ascii=False)
+        with self._get_conn() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO system_kv(key, value, updated_at)
+                   VALUES (?, ?, ?)""",
+                (key, payload, datetime.now().isoformat()),
+            )
+
+    def get_kv(self, key: str, default=None):
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM system_kv WHERE key=?", (key,)
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
 
     # ─── 通用 ───
     @staticmethod

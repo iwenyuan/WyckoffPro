@@ -55,6 +55,12 @@ from engine.weis_wave import WeisWave
 from engine.channel import ChannelAnalyzer
 from engine.pnf_chart import PnFAnalyzer
 from engine.mtf_analyzer import MTFAnalyzer
+from engine.supply_demand import SDContext
+from engine.analysis_context import (
+    enrich_ce_context, count_support_tests, count_resistance_tests,
+    calc_relative_strength, north_flow_stats, pick_pnf_downside_target,
+    DEFAULT_BENCHMARK,
+)
 from ai.llm_client import LLMClient
 from ai.falsification_engine import FalsificationEngine
 from ai.falsification_aggregator import FalsificationAggregator
@@ -85,7 +91,7 @@ mtf_analyzer = MTFAnalyzer()
 llm = LLMClient(config)
 falsification_engine = FalsificationEngine(llm, config)
 falsification_aggregator = FalsificationAggregator()
-falsification_scheduler = FalsificationScheduler(config)
+falsification_scheduler = FalsificationScheduler(config, storage=storage)
 advisor = AIAdvisor(llm, config)
 risk_mgr = RiskManager(config)
 plan_gen = TradePlanGenerator(config, storage, risk_mgr)
@@ -167,6 +173,11 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     # 构建上下文
     phase_state = phase_fsm.get_current_phase(stock_code, timeframe)
     context = _build_context(df, phase_state, thresholds)
+    context = enrich_ce_context(df, context, config)
+
+    # 北向资金（CE + 供需共用）
+    nf_stats = north_flow_stats(storage.get_north_flow(30))
+    context.update(nf_stats)
 
     # ── L1: 信号检测 ──
     signals = signal_detector.scan(df, thresholds, getattr(phase_state, "phase_code", ""), context)
@@ -183,6 +194,11 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
             "rule_detail": sig.rule_detail,
             "timeframe": timeframe,
         })
+        # 从真实信号回填 SC 低点
+        if sig.signal_type == "SC" and sig.trigger_price:
+            sc_low = float(df.iloc[-1].get("low", sig.trigger_price))
+            prev = float(context.get("sc_low") or sc_low)
+            context["sc_low"] = min(prev, sc_low)
 
     # ── L1: 反面证据积分更新 ──
     ce_result = counter_tracker.update(stock_code, df.iloc[-1], context, [s.to_dict() for s in signals])
@@ -193,33 +209,57 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     # ── L1: 信号链更新 ──
     chain = chain_tracker.update(stock_code, signals, getattr(phase_state, "phase_code", ""), timeframe)
 
-    # ── L1: 供需评分 ──
+    # ── L1: 供需评分（接入 Weis / 通道 / 北向）──
     waves = weis.calculate(df.tail(60))
     weis_balance = weis.analyze_balance(waves)
     channel = channel_analyzer.analyze(df, getattr(phase_state, "tr_upper", 0), getattr(phase_state, "tr_lower", 0))
     context["weis_balance"] = weis_balance
     context["channel_position"] = channel.channel_position
-    sd_score = sd_scorer.calculate(df.tail(20))
-    sd_breakdown = sd_scorer.get_breakdown(df.tail(20))
+    has_stopping = any(s.signal_type in ("SC", "AR", "ST", "Spring") for s in signals)
+    sd_ctx = SDContext(
+        df=df.tail(20),
+        up_vol=context.get("up_vol", 0),
+        down_vol=context.get("down_vol", 0),
+        channel_position=channel.channel_position,
+        north_flow_normalized=context.get("north_flow_normalized", 0.0),
+        weis_balance=weis_balance,
+        has_stopping_behavior=has_stopping or bool(context.get("spring_confirmed")),
+    )
+    sd_score = sd_scorer.calculate(df.tail(20), sd_ctx)
+    sd_breakdown = sd_scorer.get_breakdown(df.tail(20), sd_ctx)
 
     # ── L1: P&F目标价 ──
     pnf_chart = pnf_analyzer.build(df)
     pnf_targets = pnf_analyzer.get_targets(pnf_chart)
 
+    # ── L1: 相对强度（个股 vs 基准指数）──
+    bench = config.get("data", {}).get("benchmark_index", DEFAULT_BENCHMARK)
+    index_df = storage.get_index_daily(bench, limit=80)
+    rs = calc_relative_strength(df, index_df, lookback=20)
+    context["relative_strength"] = rs if rs is not None else 0.0
+    context["relative_strength_available"] = rs is not None
+
     # ── L1: 九大检验 ──
-    nine_context = _build_nine_tests_context(df, phase_state, chain, context, thresholds)
+    nine_context = _build_nine_tests_context(
+        df, phase_state, chain, context, thresholds, pnf_targets=pnf_targets
+    )
     nine_result = nine_tests.evaluate(stock_code, df, nine_context, thresholds)
 
-    # ── L1: MTF分析（简化：仅日线） ──
+    # ── L1: 真实 MTF（周线阶段独立评估）──
+    weekly_phase_state = await _ensure_htf_phase(stock_code, "weekly")
     mtf_alignment = mtf_analyzer.analyze(
-        weekly_phase=getattr(phase_state, "phase_code", "UNKNOWN"),
-        weekly_conf=getattr(phase_state, "confidence", 0.5),
+        weekly_phase=getattr(weekly_phase_state, "phase_code", "UNKNOWN"),
+        weekly_conf=getattr(weekly_phase_state, "confidence", 0.5),
         daily_phase=getattr(phase_state, "phase_code", "UNKNOWN"),
         daily_conf=getattr(phase_state, "confidence", 0.5),
     )
 
     # ── L4: 量化评分（规则层，两种模式共用）──
-    qs = build_quant_scores(phase_state, chain, nine_result, sd_score, mtf_alignment, ce_result)
+    qs = build_quant_scores(
+        phase_state, chain, nine_result, sd_score, mtf_alignment, ce_result,
+        relative_strength=context.get("relative_strength"),
+        relative_strength_available=context.get("relative_strength_available", False),
+    )
     user_ctx = UserContext()
     pos = position_tracker.get_position(stock_code)
     if pos:
@@ -439,28 +479,86 @@ def _build_context(df, phase_state, thresholds) -> dict:
     return ctx
 
 
-def _build_nine_tests_context(df, phase_state, chain, context, thresholds) -> dict:
-    """构建九大买入检验上下文"""
+def _build_nine_tests_context(df, phase_state, chain, context, thresholds,
+                              pnf_targets: dict = None) -> dict:
+    """构建九大买入检验上下文（使用真实 P&F / 支撑测试 / 相对强度）。"""
+    events = getattr(chain, "events", []) or [] if chain else []
+    event_types = {
+        (e.signal_type if hasattr(e, "signal_type") else e.get("signal_type", ""))
+        for e in events
+    }
+    atr = float(context.get("atr_20") or getattr(thresholds, "atr_20", 1) or 1)
+    tr_lower = float(context.get("tr_lower") or getattr(phase_state, "tr_lower", 0) or 0)
+    current = float(df["close"].iloc[-1]) if df is not None and not df.empty else 0
+    pf_target = pick_pnf_downside_target(pnf_targets or {}, current)
+
+    # 相对强度：无指数数据时给 0，使 T6 诚实失败（避免硬编码 1.1 虚通过）
+    rs = context.get("relative_strength")
+    if not context.get("relative_strength_available"):
+        rs = 0.0
+
     return {
-        "pf_target": 0,  # 简化，实际需要P&F计算
-        "has_stopping_sequence": any(
-            e.signal_type in ("SC", "AR", "ST") for e in (getattr(chain, "events", []) or [])
-        ) if chain else False,
+        "pf_target": pf_target,
+        "has_stopping_sequence": {"SC", "AR", "ST"}.issubset(event_types) or (
+            "SC" in event_types and "ST" in event_types
+        ),
         "up_vol": context.get("up_vol", 1),
         "down_vol": context.get("down_vol", 1),
-        "support_tests": 2,  # 简化
-        "last_test_vol": float(df["volume"].iloc[-1]) if not df.empty else 0,
-        "relative_strength": 1.1,  # 简化，实际需要大盘数据
-        "spring_confirmed": any(
-            e.signal_type == "Spring" for e in (getattr(chain, "events", []) or [])
-        ) if chain else False,
-        "shakeout_confirmed": False,
+        "support_tests": count_support_tests(df, tr_lower, atr),
+        "last_test_vol": float(df["volume"].iloc[-1]) if df is not None and not df.empty else 0,
+        "relative_strength": float(rs or 0),
+        "spring_confirmed": bool(
+            context.get("spring_confirmed") or "Spring" in event_types
+        ),
+        "shakeout_confirmed": bool(context.get("shakeout_confirmed", False)),
         "downtrend_broken": context.get("trend") in ("UP", "SIDEWAYS"),
-        "sos_detected": any(
-            e.signal_type == "SOS" for e in (getattr(chain, "events", []) or [])
-        ) if chain else False,
+        "sos_detected": "SOS" in event_types,
         "tr_duration": getattr(phase_state, "duration_days", 0),
+        "resistance_tests": count_resistance_tests(
+            df, float(context.get("tr_upper") or 0), atr
+        ),
     }
+
+
+async def _ensure_htf_phase(stock_code: str, htf: str = "weekly"):
+    """
+    确保更高时间框架阶段可用：必要时补数，并在该周期上跑轻量信号+FSM。
+    不再把日线阶段伪装成周线。
+    """
+    stale_days = {"weekly": 10, "monthly": 35}.get(htf, 10)
+    latest = storage.get_latest_date(stock_code, htf)
+    days_old = 9999
+    if latest:
+        try:
+            days_old = (datetime.now() - pd.to_datetime(str(latest))).days
+        except Exception:
+            days_old = 9999
+
+    if days_old > stale_days:
+        years = config.get("data", {}).get("history_years", 2)
+        start_fetch = (datetime.now() - timedelta(days=years * 365)).strftime("%Y%m%d")
+        if latest:
+            try:
+                start_fetch = (pd.to_datetime(str(latest)) + timedelta(days=1)).strftime("%Y%m%d")
+            except Exception:
+                pass
+        df_new = await asyncio.to_thread(collector.fetch_klines, stock_code, htf, start_fetch)
+        if df_new is not None and not df_new.empty:
+            storage.save_klines(stock_code, df_new, htf)
+
+    df_htf = storage.get_klines(stock_code, htf, 120)
+    if df_htf.empty:
+        logger.warning(f"{stock_code} [{htf}] 无数据，MTF 使用 UNKNOWN")
+        return phase_fsm.get_current_phase(stock_code, htf)
+
+    df_htf = cleaner.clean(df_htf)
+    thr = adaptive_thresholds.calc(df_htf)
+    phase_state = phase_fsm.get_current_phase(stock_code, htf)
+    ctx = _build_context(df_htf, phase_state, thr)
+    sigs = signal_detector.scan(df_htf, thr, getattr(phase_state, "phase_code", ""), ctx)
+    # HTF 不做完整 CE 累积，避免污染日线反面积分；仅推进阶段
+    ce_stub = {"score": 0, "alert_level": "NONE", "reversal_triggered": False}
+    return phase_fsm.process_bar(stock_code, df_htf, sigs, ce_stub, htf)
 
 
 if __name__ == "__main__":

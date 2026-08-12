@@ -3,6 +3,7 @@ data/collector.py — 多源数据采集
 主数据源：Tushare；备用数据源：AkShare
 """
 from __future__ import annotations
+import os
 import time
 from datetime import datetime, timedelta
 from typing import Optional
@@ -34,14 +35,17 @@ class DataCollector:
         if self.tushare_token:
             try:
                 import tushare as ts
-                # 使用第三方中转代理
                 self._ts_pro = ts.pro_api(self.tushare_token)
-                self._ts_pro._DataApi__http_url = 'http://lianghua.nanyangqiankun.top'
-                
+                # 可选自定义 API 地址（代理）；未配置则走官方默认
+                api_url = self.config.get("tushare_api_url") or os.getenv("TUSHARE_API_URL")
+                if api_url:
+                    self._ts_pro._DataApi__http_url = api_url
+                    logger.info(f"Tushare 使用自定义 API: {api_url}")
+
                 # 测试连通性
                 self._ts_pro.trade_cal(exchange="SSE", start_date="20240101", end_date="20240102")
                 self._ts_available = True
-                logger.info("✅ Tushare 初始化成功（通过代理中转）")
+                logger.info("✅ Tushare 初始化成功")
             except Exception as e:
                 logger.warning(f"⚠️ Tushare 初始化失败：{e}，将降级到 AkShare")
 

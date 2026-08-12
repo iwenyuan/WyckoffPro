@@ -13,7 +13,7 @@ from loguru import logger
 
 
 SIGNAL_TYPES = ["SC", "AR", "ST", "Spring", "SOS", "SOW", "UT", "UTAD",
-                "JOC", "LPSY", "VDB", "BC", "PSY"]
+                "JOC", "BreakIce", "LPSY", "VDB", "BC", "PSY"]
 
 
 @dataclass
@@ -72,11 +72,12 @@ class SignalDetector:
             ("SOW",    self._detect_sow),
             ("UT",     self._detect_ut),
             ("UTAD",   self._detect_utad),
-            ("JOC",    self._detect_joc),
-            ("LPSY",   self._detect_lpsy),
-            ("VDB",    self._detect_vdb),
-            ("BC",     self._detect_bc),
-            ("PSY",    self._detect_psy),
+            ("JOC",      self._detect_joc),
+            ("BreakIce", self._detect_breakice),
+            ("LPSY",     self._detect_lpsy),
+            ("VDB",      self._detect_vdb),
+            ("BC",       self._detect_bc),
+            ("PSY",      self._detect_psy),
         ]
 
         for sig_type, fn in detectors:
@@ -260,6 +261,28 @@ class SignalDetector:
 
         likelihood = s1 * 0.45 + s2 * 0.35 + s3 * 0.20
         return likelihood, f"突破Creek={breaks_creek}, 量={vol_ratio:.2f}x阈值"
+
+    def _detect_breakice(self, bar, df, t: Thresholds, ctx: dict) -> tuple[float, str]:
+        """跌破冰线 (BreakIce) — 派发链末端，JOC 的对称信号"""
+        ice = ctx.get("ice_line", 0) or ctx.get("tr_lower", 0)
+        if ice <= 0:
+            return 0.0, "无Ice线"
+
+        breaks_ice = bar["close"] < ice
+        vol_ratio = bar["volume"] / (t.joc_vol_threshold + 1e-9)
+        price_gap = (ice - bar["close"]) / (t.atr_20 + 1e-9)
+        is_down = bar["close"] < bar["open"]
+
+        s1 = 1.0 if breaks_ice else max(0.0, 1 - (bar["close"] - ice) / (t.atr_20 + 1e-9))
+        s2 = min(1.0, vol_ratio)
+        s3 = min(1.0, max(0.0, price_gap / 0.5))
+        s4 = 1.0 if is_down else 0.3
+
+        likelihood = s1 * 0.40 + s2 * 0.30 + s3 * 0.15 + s4 * 0.15
+        phase_code = ctx.get("phase_code", "")
+        if "DIS" not in phase_code and "MKD" not in phase_code:
+            likelihood *= 0.6  # 非派发/下跌阶段降权
+        return likelihood, f"跌破Ice={breaks_ice}, 量={vol_ratio:.2f}x阈值"
 
     def _detect_lpsy(self, bar, df, t: Thresholds, ctx: dict) -> tuple[float, str]:
         """最后供应点 (Last Point of Supply)"""

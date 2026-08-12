@@ -2,6 +2,10 @@
 backtest/engine.py — 回测引擎 V2
 基于历史信号的事件驱动回测，评估威科夫策略有效性。
 
+支持:
+  - 外部信号列表（Analysis 落库信号）
+  - walk-forward：按日重放 SignalDetector，无需事先跑分析
+
 止损类型:
   "atr"   — entry - ATR20 × atr_mult（默认）
   "pct"   — entry × (1 - stop_pct/100)
@@ -27,10 +31,76 @@ from backtest.metrics import calc_metrics, BacktestMetrics
 class BacktestEngine:
     def __init__(self, config: dict):
         self.config = config
-        self.initial_capital = 100_000.0
+        self.initial_capital = float(config.get("backtest", {}).get("initial_capital", 100_000.0))
         self.commission_rate  = 0.0003   # 万三双向
         self.stamp_duty       = 0.001    # 印花税（仅卖出）
         self.position_pct     = 0.30     # 每次使用 30% 资金
+
+    # ──────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def generate_signals_walkforward(
+        df: pd.DataFrame,
+        config: dict,
+        min_bars: int = 60,
+        phase_code: str = "ACC-B",
+    ) -> List[Dict]:
+        """
+        按日 walk-forward 扫描信号：对每个交易日用截至当日的历史窗口检测。
+        返回可直接喂给 run() 的信号字典列表。
+        """
+        from engine.thresholds import AdaptiveThresholds
+        from engine.signal_detector import SignalDetector
+
+        if df is None or df.empty or len(df) < min_bars + 5:
+            return []
+
+        df = df.sort_values("trade_date").reset_index(drop=True).copy()
+        if "atr_20" not in df.columns or df["atr_20"].fillna(0).eq(0).all():
+            prev_close = df["close"].shift(1)
+            tr = pd.concat([
+                df["high"] - df["low"],
+                (df["high"] - prev_close).abs(),
+                (df["low"] - prev_close).abs(),
+            ], axis=1).max(axis=1)
+            df["atr_20"] = tr.rolling(20, min_periods=1).mean()
+
+        detector = SignalDetector(config)
+        thresholds_calc = AdaptiveThresholds(
+            config.get("thresholds", {}).get("adaptive_lookback", 120)
+        )
+        out: List[Dict] = []
+
+        for i in range(min_bars, len(df)):
+            window = df.iloc[: i + 1]
+            thr = thresholds_calc.calc(window)
+            # 轻量上下文：趋势 + 近60高低 + 滚动 TR 近似
+            close = window["close"]
+            ma20 = close.rolling(20, min_periods=5).mean()
+            c = float(close.iloc[-1])
+            m = float(ma20.iloc[-1]) if not pd.isna(ma20.iloc[-1]) else c
+            trend = "UP" if c > m * 1.02 else ("DOWN" if c < m * 0.98 else "SIDEWAYS")
+            tr_lower = float(window["low"].tail(40).quantile(0.15))
+            tr_upper = float(window["high"].tail(40).quantile(0.85))
+            ctx = {
+                "trend": trend,
+                "low_60d": float(window["low"].tail(60).min()),
+                "high_60d": float(window["high"].tail(60).max()),
+                "tr_lower": tr_lower,
+                "tr_upper": tr_upper,
+                "creek_line": tr_upper,
+                "ice_line": tr_lower,
+                "phase_code": phase_code,
+                "atr_20": float(window["atr_20"].iloc[-1] or 1),
+                "has_sc": True,
+            }
+            signals = detector.scan(window, thr, phase_code=phase_code, context=ctx)
+            for s in signals:
+                d = s.to_dict()
+                d["signal_date"] = str(window.iloc[-1]["trade_date"])
+                out.append(d)
+
+        logger.info(f"Walk-forward 生成信号 {len(out)} 条（覆盖 {len(df) - min_bars} 个交易日）")
+        return out
 
     # ──────────────────────────────────────────────────────────────────────
     def run(
