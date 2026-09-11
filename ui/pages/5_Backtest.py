@@ -17,6 +17,7 @@ from backtest.engine import BacktestEngine
 
 st.set_page_config(page_title="Backtest - WyckoffPro", page_icon="⏪", layout="wide")
 st.title("⏪ 策略历史回测")
+st.caption("默认按日重放阶段机与反面积分（不再冻结吸筹B）。信号当日不成交，下一根开盘买入；A 股 T+1 买入当日不可卖。Sharpe / Calmar 用逐日净值。")
 
 # ══════════════════════════════════════════════════════════
 # 顶部：标的 & 时间配置
@@ -130,6 +131,12 @@ with tab_run:
                     atr_mult, stop_pct = 2.0, 5.0
                 rr = st.slider("盈亏比 (RR)", 1.0, 5.0, 2.0, 0.5, key="bt_rr",
                                help="目标价 = 入场价 + 止损距离 × RR")
+                replay_fsm = st.checkbox(
+                    "按日重放 FSM + 反面积分",
+                    value=bool(config.get("backtest", {}).get("replay_fsm", True)),
+                    key="bt_replay_fsm",
+                    help="忽略落库信号，按交易日重放检测器与阶段机。不再把阶段冻结为吸筹B。信号当日不成交，下一根开盘价买入（T+1）。",
+                )
 
         run_btn = st.button("▶️ 运行回测", type="primary", key="bt_run")
 
@@ -155,16 +162,22 @@ with tab_run:
                 engine = BacktestEngine(config)
                 engine.initial_capital = init_cap * 10_000
 
-                # 无落库信号时自动 walk-forward 重放检测，无需先跑 Analysis
-                if not signals:
-                    st.info("未找到历史落库信号，正在按日 walk-forward 生成信号…")
+                use_wf = replay_fsm or not signals
+                if use_wf:
+                    if not signals:
+                        st.info("未找到历史落库信号，正在按日 walk-forward 重放 FSM…")
+                    else:
+                        st.info("已启用 FSM 重放：忽略落库信号，按截至当日的历史窗口重新检测。")
                     min_bars = int(config.get("backtest", {}).get("walkforward_min_bars", 60))
                     signals = BacktestEngine.generate_signals_walkforward(
-                        df, config, min_bars=min_bars
+                        df, config, min_bars=min_bars, stock_code=code, replay_fsm=True
                     )
                     if not signals:
                         st.warning("Walk-forward 未能生成有效信号（数据可能过短）。")
                         st.stop()
+                elif not signals:
+                    st.warning("没有可用信号。")
+                    st.stop()
 
                 res = engine.run(
                     code, df, signals,
@@ -198,15 +211,18 @@ with tab_run:
             mc1.metric("交易次数",   m.get("total_trades", 0))
             mc2.metric("胜率",       f"{m.get('win_rate', 0)}%", help=tip("胜率"))
             mc3.metric("总收益率",   f"{m.get('total_return', 0)}%",
-                       delta=f"年化 {m.get('annualized_return', 0)}%")
+                       delta=f"年化 {m.get('annualized_return', 0)}%",
+                       help=tip("总收益率"))
             mc4.metric("最大回撤",   f"{m.get('max_drawdown', 0)}%", help=tip("最大回撤"))
             mc5.metric("盈亏比",     m.get("profit_factor", 0), help=tip("Profit Factor"))
-            mc6.metric("Sharpe",     m.get("sharpe_ratio", 0))
+            mc6.metric("Sharpe",     m.get("sharpe_ratio", 0), help=tip("Sharpe"))
 
-            ma1, ma2, ma3 = st.columns(3)
+            ma1, ma2, ma3, ma4, ma5 = st.columns(5)
             ma1.metric("平均盈利",   f"{m.get('avg_win_pct', 0)}%")
             ma2.metric("平均亏损",   f"{m.get('avg_loss_pct', 0)}%")
             ma3.metric("平均持仓天", m.get("avg_hold_days", 0))
+            ma4.metric("Calmar",     m.get("calmar_ratio", 0), help=tip("Calmar"))
+            ma5.metric("超额收益",   f"{m.get('excess_return', 0)}%", help=tip("超额收益"))
 
             # ── 图表区 ─────────────────────────────────────────────
             st.divider()
@@ -388,6 +404,8 @@ with tab_history:
             "年化收益": f"{h['metrics'].get('annualized_return', 0)}%",
             "最大回撤": f"{h['metrics'].get('max_drawdown', 0)}%",
             "Sharpe": h["metrics"].get("sharpe_ratio", 0),
+            "Calmar": h["metrics"].get("calmar_ratio", 0),
+            "超额":   f"{h['metrics'].get('excess_return', 0)}%",
         } for h in history])
         st.dataframe(h_df, use_container_width=True, hide_index=True)
 
@@ -409,7 +427,10 @@ with tab_history:
                 d3.metric("总收益",   f"{dm.get('total_return', 0)}%")
                 d4.metric("年化收益", f"{dm.get('annualized_return', 0)}%")
                 d5.metric("最大回撤", f"{dm.get('max_drawdown', 0)}%")
-                d6.metric("Sharpe",   dm.get("sharpe_ratio", 0))
+                d6.metric("Sharpe",   dm.get("sharpe_ratio", 0), help=tip("Sharpe"))
+                d7, d8 = st.columns(2)
+                d7.metric("Calmar", dm.get("calmar_ratio", 0), help=tip("Calmar"))
+                d8.metric("超额收益", f"{dm.get('excess_return', 0)}%", help=tip("超额收益"))
 
                 dt_trades = detail.get("trades", [])
                 if dt_trades:

@@ -53,6 +53,9 @@ risk:
 backtest:
   initial_capital: 100000
   walkforward_min_bars: 60
+  slippage_bps: 5
+  fill_next_bar: true
+  replay_fsm: true
 ai:
   enabled: false
   api_provider: moonshot

@@ -116,7 +116,7 @@ CI（GitHub Actions）会在 push / PR 时自动跑测试。
 * 九大检验 / 供需评分接入 P&F、支撑测试、相对强度、北向、Weis/通道
 * 反面证据多 bar 上下文（Spring 失败、SC 破位等）
 * 实现 `BreakIce` 派发链末端信号
-* 回测支持 walk-forward 按日重放信号；优化器参数与引擎对齐
+* 回测 walk-forward 按日重放 FSM / 反面积分（不再冻结 ACC-B）；Sharpe 用日净值；T+1 与涨停约束
 * 证伪冷却状态持久化；`portfolio_value` / 可配置 Tushare API 地址
 * Settings 可写关键配置；基准指数/交易日历自动同步；Analysis 单次管线对比规则与 AI
 * Docker Compose 一键启动；盘后告警（local / Telegram）+ 冷却；Diagnostics 诊断页

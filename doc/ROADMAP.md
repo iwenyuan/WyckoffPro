@@ -3,7 +3,9 @@
 ## 已完成
 ### 可信度
 - 周线真实 MTF、九大检验/供需/CE 真接线、BreakIce
-- Walk-forward 回测、证伪冷却持久化、CI / LICENSE
+- Walk-forward **按日重放 PhaseFSM + 反面积分**（不再冻结 ACC-B）；日净值 Sharpe / Calmar；T+1、涨停买不进、滑点
+- 教科书级合成夹具（SC→Spring、UTAD→BreakIce）+ 病理序列
+- 证伪冷却持久化、CI / LICENSE
 - Settings 可写、基准指数同步、交易日新鲜度、Analysis 单次双视图
 
 ### 产品体验
@@ -22,6 +24,6 @@
 | 实盘接入（vn.py 等） | 中长期 | 低 |
 
 ## 下一步建议
-1. Demo 模式 / Discord 通道（可选）
-2. 板块强弱排序 / Volume Profile 深化
-3. 实盘与 ML 因子工厂保持研究态，勿阻塞主线
+1. ZigZag Weis Wave + Volume Profile
+2. 板块强弱排序 / Scanner 截面
+3. Demo 无 Token 模式；实盘与 ML 保持研究态

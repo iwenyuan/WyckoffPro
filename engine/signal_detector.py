@@ -255,20 +255,18 @@ class SignalDetector:
         return likelihood, f"穿透={penetration:.2f}ATR, 收回={close_below}"
 
     def _detect_utad(self, bar, df, t: Thresholds, ctx: dict) -> tuple[float, str]:
-        """吸筹区末期试探 (UTAD)"""
-        # UTAD: 在吸筹后期出现，类似UT但量价更明显
+        """派发后上冲 (UTAD) — 派发阶段 C 的假突破，不是吸筹信号。"""
         tr_upper = ctx.get("tr_upper", 0)
         if tr_upper <= 0:
             return 0.0, "无TR区间"
         phase_code = ctx.get("phase_code", "")
-        if "ACC" not in phase_code:
-            return 0.0, "非吸筹阶段"
+        if "DIS" not in str(phase_code):
+            return 0.0, "非派发阶段"
 
         likelihood, detail = self._detect_ut(bar, df, t, ctx)
-        # UTAD需要更强的放量
         vol_ratio = bar["volume"] / (t.avg_vol_20 + 1e-9)
         likelihood = likelihood * 0.7 + min(1.0, vol_ratio / 2.0) * 0.3
-        return likelihood, f"UTAD（吸筹末期）: {detail}"
+        return likelihood, f"UTAD（派发末期上冲）: {detail}"
 
     def _detect_joc(self, bar, df, t: Thresholds, ctx: dict) -> tuple[float, str]:
         """跳出冰点 (Jump Over Creek / JOC)"""

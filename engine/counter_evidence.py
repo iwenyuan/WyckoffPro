@@ -112,6 +112,16 @@ class CounterEvidenceTracker:
         self._save(stock_code)
         logger.info(f"[{stock_code}] 反面积分重置，新假设: {hypothesis}")
 
+    def sync_hypothesis(self, stock_code: str, phase_code: str):
+        """FSM 假设（吸筹/派发）变化时重置积分，避免用吸筹计分表去打派发。"""
+        from engine.phase_fsm import PHASES
+        hyp = (PHASES.get(phase_code) or {}).get("hypothesis")
+        if not hyp:
+            return
+        state = self.get_state(stock_code)
+        if state.hypothesis != hyp:
+            self.reset(stock_code, hyp)
+
     def update(self, stock_code: str, bar: pd.Series, context: dict, signals: list) -> dict:
         """
         处理新K线，更新反面积分。
@@ -165,9 +175,19 @@ class CounterEvidenceTracker:
 
     # ─── 内部检查逻辑 ───
 
+    @staticmethod
+    def _signal_types(signals: list) -> set:
+        out = set()
+        for s in signals or []:
+            if hasattr(s, "signal_type"):
+                out.add(s.signal_type)
+            elif isinstance(s, dict):
+                out.add(s.get("signal_type", ""))
+        return out
+
     def _check_acc_events(self, state: CEState, bar: pd.Series, context: dict, signals: list, today: str):
         """检查吸筹假设下的反面事件"""
-        signal_types = {s.get("signal_type", "") for s in signals}
+        signal_types = self._signal_types(signals)
         sc_low = context.get("sc_low", 0)
         current_low = bar.get("low", 0)
         atr = context.get("atr_20", bar.get("atr_20", 1))
@@ -214,7 +234,7 @@ class CounterEvidenceTracker:
 
     def _check_dis_events(self, state: CEState, bar: pd.Series, context: dict, signals: list, today: str):
         """检查派发假设下的反面事件（对称逻辑）"""
-        signal_types = {s.get("signal_type", "") for s in signals}
+        signal_types = self._signal_types(signals)
         # 派发假设的反面证据：出现吸筹信号（Spring/SOS）
         if "Spring" in signal_types:
             self._add_event(state, "SPRING_IN_DIS", today, +25, "RULE")

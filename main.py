@@ -227,6 +227,7 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
             context["sc_low"] = min(prev, sc_low)
 
     # ── L1: 反面证据积分更新 ──
+    counter_tracker.sync_hypothesis(stock_code, getattr(phase_state, "phase_code", ""))
     ce_result = counter_tracker.update(stock_code, df.iloc[-1], context, [s.to_dict() for s in signals])
 
     # ── L1: 阶段FSM更新 ──
