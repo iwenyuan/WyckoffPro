@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Streamlit App](https://img.shields.io/badge/Streamlit-UI-FF4B4B.svg)](https://streamlit.io/)
 
-**WyckoffPro V3.1** 是一套基于孟洪涛《威科夫操盘法》核心理论，并结合大语言模型 (DeepSeek) 增强验证的本地化量价分析辅助交易系统。
+**WyckoffPro V3.1** 是一套基于孟洪涛《威科夫操盘法》核心理论，并结合大语言模型 (月之暗面 Kimi) 增强验证的本地化量价分析辅助交易系统。
 
 本系统旨在消除传统基于形态学的主观交易盲区，通过强规则驱动的**状态机(FSM)**追踪价格周期，运用创新的**AI反向证伪(Falsification)**机制过滤假信号，为您提供高胜率、严格风控的量化投资参考。
 
@@ -35,7 +35,7 @@
 
 1. **`data/` (数据层)**：整合 Tushare (Primary) 与 AkShare (Fallback)，支持 SQLite3 本地高速缓存和日线级别指标修正。
 2. **`engine/` (核心引擎层)**：13型信号判定，九大检验，阶段转移机，反面证据积分表。
-3. **`ai/` (智能层)**：适配 OpenAI SDK 协议接入 DeepSeek，处理复杂的行情叙事一致性判断。
+3. **`ai/` (智能层)**：适配 OpenAI SDK 协议接入月之暗面 (Moonshot/Kimi)，处理复杂的行情叙事一致性判断。
 4. **`trade/` (交易层)**：持仓台账追踪、投资顾问 L4 防护门控。
 5. **`ui/` (前端层)**：基于 Streamlit 框架，提供 Dashboard、多股 Scanner 等直观管理体验。
 
@@ -58,7 +58,7 @@ pip install -r requirements.txt
 
 你需要准备以下必要组件:
 1. [Tushare Pro 账号 Token](https://tushare.pro/register) (用于行情数据源获取)
-2. [DeepSeek API Key](https://platform.deepseek.com/) (用于支持AI逆向证伪)
+2. [月之暗面 Moonshot API Key](https://platform.moonshot.cn/) (用于支持AI逆向证伪)
 
 ```yaml
 # config/default.yaml 修改示例
@@ -67,9 +67,10 @@ data:
 
 ai:
   enabled: true
-  api_key: "YOUR_DEEPSEEK_API_KEY_HERE"
-  api_base_url: "https://api.deepseek.com"
-  model: "deepseek-chat"
+  api_provider: moonshot
+  api_key: "YOUR_MOONSHOT_API_KEY_HERE"
+  api_base_url: "https://api.moonshot.cn/v1"
+  model: "moonshot-v1-32k"
 ```
 
 ---
@@ -79,14 +80,14 @@ ai:
 ### 本机启动
 ```bash
 pip install -r requirements.txt
-# 配置 Tushare / DeepSeek（Settings 页或 .env）
+# 配置 Tushare / 月之暗面（Settings 页或 .env）
 streamlit run ui/app.py
 ```
 浏览器打开 `http://localhost:8501`：Settings 添加自选股 → Scanner 扫描 → Analysis / Diagnostics 查看。
 
 ### Docker 一键启动
 ```bash
-# 可选：准备 .env（TUSHARE_TOKEN / DEEPSEEK_API_KEY / TELEGRAM_*）
+# 可选：准备 .env（TUSHARE_TOKEN / MOONSHOT_API_KEY / TELEGRAM_*）
 docker compose up -d --build
 # UI: http://localhost:8501
 

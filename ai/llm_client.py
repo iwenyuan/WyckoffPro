@@ -1,5 +1,5 @@
 """
-ai/llm_client.py — DeepSeek API 统一调用封装（OpenAI 兼容 SDK）
+ai/llm_client.py — OpenAI 兼容 LLM 统一调用封装（默认月之暗面 Moonshot/Kimi）
 """
 from __future__ import annotations
 import json
@@ -18,7 +18,7 @@ except ImportError:
 
 class LLMClient:
     """
-    DeepSeek API 封装，兼容 OpenAI SDK。
+    OpenAI 兼容 API 封装（月之暗面 / DeepSeek / 其它同协议服务均可）。
     内置：每日 token 预算控制、重试机制、JSON解析。
     """
 
@@ -26,8 +26,11 @@ class LLMClient:
         self.config = config.get("ai", {})
         self.enabled = self.config.get("enabled", False)
         self.api_key = self.config.get("api_key", "")
-        self.api_base = self.config.get("api_base_url", "https://api.deepseek.com")
-        self.model = self.config.get("model", "deepseek-chat")
+        self.api_base = self.config.get(
+            "api_base_url", "https://api.moonshot.cn/v1"
+        )
+        self.provider = self.config.get("api_provider", "moonshot")
+        self.model = self.config.get("model", "moonshot-v1-32k")
         self.max_tokens = self.config.get("max_tokens", 2000)
         self.temperature = self.config.get("temperature", 0.1)
         self.daily_budget = self.config.get("daily_token_budget", 200000)
@@ -40,14 +43,17 @@ class LLMClient:
 
     def _init_client(self):
         if not OPENAI_AVAILABLE:
-            logger.error("openai 库未安装，无法初始化 DeepSeek 客户端")
+            logger.error("openai 库未安装，无法初始化 LLM 客户端")
             self.enabled = False
             return
         try:
             self._client = OpenAI(api_key=self.api_key, base_url=self.api_base)
-            logger.info(f"✅ DeepSeek 客户端初始化成功（模型: {self.model}）")
+            logger.info(
+                f"✅ LLM 客户端初始化成功（provider={self.provider}, "
+                f"model={self.model}, base={self.api_base}）"
+            )
         except Exception as e:
-            logger.error(f"❌ DeepSeek 客户端初始化失败: {e}")
+            logger.error(f"❌ LLM 客户端初始化失败: {e}")
             self.enabled = False
 
     def chat(self, messages: List[Dict], system: str = None,
@@ -82,15 +88,17 @@ class LLMClient:
                 content = response.choices[0].message.content
                 tokens = response.usage.total_tokens if response.usage else 0
                 self._daily_used += tokens
-                
-                #记录最后一次调用的指标
+
                 self.last_call_metrics = {
                     "timestamp": datetime.now().strftime("%H:%M:%S"),
                     "duration": round(duration, 2),
                     "tokens": tokens
                 }
-                
-                logger.debug(f"LLM调用成功 ({duration:.2f}s)，消耗{tokens}Token，今日已用{self._daily_used}/{self.daily_budget}")
+
+                logger.debug(
+                    f"LLM调用成功 ({duration:.2f}s)，消耗{tokens}Token，"
+                    f"今日已用{self._daily_used}/{self.daily_budget}"
+                )
                 return content
             except Exception as e:
                 wait = 2 ** attempt
@@ -115,7 +123,6 @@ class LLMClient:
     def _parse_json(text: str) -> Optional[Dict]:
         """解析LLM返回的JSON，支持多种格式"""
         text = text.strip()
-        # 去除 markdown 代码块
         if "```json" in text:
             start = text.find("```json") + 7
             end = text.rfind("```")
@@ -127,7 +134,6 @@ class LLMClient:
         try:
             return json.loads(text)
         except json.JSONDecodeError:
-            # 尝试提取第一个 { ... }
             start = text.find("{")
             end = text.rfind("}") + 1
             if start >= 0 and end > start:

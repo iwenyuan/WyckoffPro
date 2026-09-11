@@ -42,6 +42,16 @@ if st.button("🚀 开始全量扫描 (Daily Pipeline)", type="primary"):
 
         results = []
         pending_alerts = []
+        # 扫描前先确保交易日历覆盖到今天，避免缺口误判为 0
+        try:
+            if trading_calendar.is_calendar_behind() or len(storage.get_trade_dates() or []) < 200:
+                collector.ensure_benchmark_and_calendar(
+                    config.get("data", {}).get("benchmark_index", "000001.SH"), 1
+                )
+                trading_calendar.invalidate()
+        except Exception:
+            pass
+
         for i, w in enumerate(wl):
             code = w["stock_code"]
             name = w.get("stock_name", "")

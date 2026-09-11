@@ -63,6 +63,18 @@ with col_end:
 
 # ── 刷新分析：单次 pipeline（规则+AI 同趟，避免双跑改写状态）────────────
 if force_run:
+    # ── Step 0: 交易日历未覆盖到今天时先续写，避免误判「已是最新」──
+    try:
+        from config.runtime import load_yaml as _load_yaml
+        _bench = _load_yaml().get("data", {}).get("benchmark_index", "000001.SH")
+        if trading_calendar.is_calendar_behind() or len(storage.get_trade_dates() or []) < 200:
+            _meta = collector.ensure_benchmark_and_calendar(_bench, max_trading_gap=1)
+            trading_calendar.invalidate()
+            if _meta.get("calendar_rows"):
+                st.caption(f"📅 交易日历已续写 {_meta['calendar_rows']} 天")
+    except Exception:
+        pass
+
     # ── Step 1: 交易日新鲜度检查 & 显式同步（UI 层，可见反馈）──
     _stale_gap = STALE_TRADING_GAPS.get(analysis_tf, 1)
     _latest_raw = storage.get_latest_date(stock_code, analysis_tf)
@@ -89,11 +101,24 @@ if force_run:
             if not _df_new.empty:
                 storage.save_klines(stock_code, _df_new, analysis_tf)
                 _new_latest = _df_new["trade_date"].max()
+                _src = collector.last_fetch_metrics.get("source", "?")
                 _sync_placeholder.success(
-                    f"✅ 数据同步完成：新增 **{len(_df_new)}** 条，最新交易日 **{_new_latest}**"
+                    f"✅ 数据同步完成（{_src}）：新增 **{len(_df_new)}** 条，最新交易日 **{_new_latest}**"
                 )
             else:
-                _sync_placeholder.warning("⚠️ 数据源未返回新数据（可能是非交易日或限流），继续使用已有数据")
+                _err = collector.last_error or collector.last_fetch_metrics.get("error") or "未知原因"
+                _has_old = _latest_dt is not None
+                if _has_old:
+                    _sync_placeholder.warning(
+                        f"⚠️ 未能拉取到更新数据，继续使用已有数据（最新 {_date_str}）。\n\n"
+                        f"**原因：** {_err}\n\n"
+                        f"建议：在 Settings 配置有效 **Tushare Token**；若使用系统代理（如 7890），"
+                        f"请开启代理软件或关闭系统代理后重试。"
+                    )
+                else:
+                    _sync_placeholder.error(
+                        f"❌ 本地无历史数据且同步失败，无法分析。\n\n**原因：** {_err}"
+                    )
         except Exception as _se:
             _sync_placeholder.error(f"❌ 数据同步失败：{_se}")
     else:

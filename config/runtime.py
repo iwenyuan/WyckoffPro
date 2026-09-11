@@ -17,6 +17,9 @@ SENSITIVE_PATHS = (
     ("ai", "api_key"),
 )
 
+# 兼容旧 DeepSeek 环境变量名
+_AI_KEY_ENV_CANDIDATES = ("MOONSHOT_API_KEY", "AI_API_KEY", "DEEPSEEK_API_KEY")
+
 
 def load_yaml(path: str = DEFAULT_YAML) -> dict:
     with open(path, "r", encoding="utf-8") as f:
@@ -28,12 +31,21 @@ def save_yaml(cfg: dict, path: str = DEFAULT_YAML) -> None:
         yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
 
+def _resolve_ai_api_key() -> Optional[str]:
+    for name in _AI_KEY_ENV_CANDIDATES:
+        val = os.getenv(name)
+        if val:
+            return val
+    return None
+
+
 def apply_env_overrides(cfg: dict) -> dict:
     cfg = deepcopy(cfg)
     if os.getenv("TUSHARE_TOKEN"):
         cfg.setdefault("data", {})["tushare_token"] = os.getenv("TUSHARE_TOKEN")
-    if os.getenv("DEEPSEEK_API_KEY"):
-        cfg.setdefault("ai", {})["api_key"] = os.getenv("DEEPSEEK_API_KEY")
+    ai_key = _resolve_ai_api_key()
+    if ai_key:
+        cfg.setdefault("ai", {})["api_key"] = ai_key
     if os.getenv("TUSHARE_API_URL"):
         cfg.setdefault("data", {})["tushare_api_url"] = os.getenv("TUSHARE_API_URL")
     return cfg
@@ -48,7 +60,7 @@ def mask_secret(value: str) -> str:
 
 
 def write_env_secrets(tushare_token: Optional[str] = None,
-                      deepseek_key: Optional[str] = None,
+                      ai_api_key: Optional[str] = None,
                       tushare_api_url: Optional[str] = None) -> None:
     """将密钥写入 .env（不提交仓库），供下次启动 load_dotenv。"""
     existing: Dict[str, str] = {}
@@ -63,8 +75,11 @@ def write_env_secrets(tushare_token: Optional[str] = None,
 
     if tushare_token:
         existing["TUSHARE_TOKEN"] = tushare_token
-    if deepseek_key:
-        existing["DEEPSEEK_API_KEY"] = deepseek_key
+    if ai_api_key:
+        existing["MOONSHOT_API_KEY"] = ai_api_key
+        # 清理旧键，避免启动时仍优先读到 DeepSeek
+        existing.pop("DEEPSEEK_API_KEY", None)
+        existing.pop("AI_API_KEY", None)
     if tushare_api_url is not None:
         if tushare_api_url:
             existing["TUSHARE_API_URL"] = tushare_api_url
@@ -79,7 +94,8 @@ def write_env_secrets(tushare_token: Optional[str] = None,
 def update_settings(
     *,
     tushare_token: str = None,
-    deepseek_key: str = None,
+    ai_api_key: str = None,
+    deepseek_key: str = None,  # 兼容旧调用方
     tushare_api_url: str = None,
     ai_enabled: bool = None,
     portfolio_value: float = None,
@@ -90,6 +106,9 @@ def update_settings(
     更新 default.yaml 中的非敏感/可选字段，密钥默认写入 .env。
     返回更新后的完整配置（含 env 覆盖）。
     """
+    if ai_api_key is None and deepseek_key is not None:
+        ai_api_key = deepseek_key
+
     cfg = load_yaml()
     cfg.setdefault("data", {})
     cfg.setdefault("ai", {})
@@ -104,9 +123,8 @@ def update_settings(
     if tushare_api_url is not None:
         cfg["data"]["tushare_api_url"] = tushare_api_url.strip()
 
-    # 密钥：默认不落 yaml，写入 .env；若用户坚持也可写 yaml
     token_to_env = tushare_token.strip() if tushare_token and not tushare_token.startswith("YOUR_") else None
-    key_to_env = deepseek_key.strip() if deepseek_key and not deepseek_key.startswith("YOUR_") else None
+    key_to_env = ai_api_key.strip() if ai_api_key and not ai_api_key.startswith("YOUR_") else None
 
     if keep_secrets_in_yaml:
         if token_to_env:
@@ -114,19 +132,19 @@ def update_settings(
         if key_to_env:
             cfg["ai"]["api_key"] = key_to_env
     else:
-        # yaml 保留占位，真实值走 env
         if token_to_env:
             cfg["data"]["tushare_token"] = "YOUR_TUSHARE_TOKEN_HERE"
         if key_to_env:
-            cfg["ai"]["api_key"] = "YOUR_DEEPSEEK_API_KEY_HERE"
+            cfg["ai"]["api_key"] = "YOUR_MOONSHOT_API_KEY_HERE"
 
     save_yaml(cfg)
     write_env_secrets(token_to_env, key_to_env, tushare_api_url)
-    # 同步到当前进程环境，便于热更新立即生效
     if token_to_env:
         os.environ["TUSHARE_TOKEN"] = token_to_env
     if key_to_env:
-        os.environ["DEEPSEEK_API_KEY"] = key_to_env
+        os.environ["MOONSHOT_API_KEY"] = key_to_env
+        os.environ.pop("DEEPSEEK_API_KEY", None)
+        os.environ.pop("AI_API_KEY", None)
     if tushare_api_url is not None:
         if tushare_api_url:
             os.environ["TUSHARE_API_URL"] = tushare_api_url.strip()
@@ -143,7 +161,6 @@ def apply_to_main_module(cfg: dict) -> None:
         return
 
     m.config = cfg
-    # 刷新 collector / llm 关键字段
     try:
         m.collector.config = cfg.get("data", {})
         m.collector.tushare_token = cfg.get("data", {}).get("tushare_token", "")

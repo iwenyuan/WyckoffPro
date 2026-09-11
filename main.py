@@ -27,8 +27,10 @@ def load_config(config_path: str = "config/default.yaml") -> dict:
     # 环境变量覆盖 yaml 占位符（优先级：.env / 系统环境变量 > yaml）
     if os.getenv("TUSHARE_TOKEN"):
         cfg["data"]["tushare_token"] = os.getenv("TUSHARE_TOKEN")
-    if os.getenv("DEEPSEEK_API_KEY"):
-        cfg["ai"]["api_key"] = os.getenv("DEEPSEEK_API_KEY")
+    for key_name in ("MOONSHOT_API_KEY", "AI_API_KEY", "DEEPSEEK_API_KEY"):
+        if os.getenv(key_name):
+            cfg["ai"]["api_key"] = os.getenv(key_name)
+            break
     return cfg
 
 
@@ -130,6 +132,15 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
     }
     
     logger.info(f"═══ 开始分析 {stock_code} ({timeframe}) ═══")
+
+    # 交易日历未覆盖到今天时先续写，避免误判「已是最新」而跳过补数
+    try:
+        if trading_calendar.is_calendar_behind():
+            bench0 = config.get("data", {}).get("benchmark_index", DEFAULT_BENCHMARK)
+            await asyncio.to_thread(collector.ensure_benchmark_and_calendar, bench0, 1)
+            trading_calendar.invalidate()
+    except Exception as e:
+        logger.debug(f"分析前日历续写跳过: {e}")
 
     # ── L1: 数据获取（按交易日缺口判断新鲜度）──
     stale_gap = STALE_TRADING_GAPS.get(timeframe, 1)
@@ -260,7 +271,7 @@ async def daily_analysis_pipeline(stock_code: str, timeframe: str = "daily",
                 "calendar_rows": sync_meta.get("calendar_rows", 0),
                 "index_latest": sync_meta.get("index_latest"),
             })
-            trading_calendar._days = None  # 刷新缓存
+            trading_calendar.invalidate()  # 刷新缓存
     except Exception as e:
         logger.warning(f"基准指数/交易日历同步失败: {e}")
     index_df = storage.get_index_daily(bench, limit=80)

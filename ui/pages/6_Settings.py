@@ -76,11 +76,17 @@ with tab2:
                 value=data_cfg.get("benchmark_index", "000001.SH"),
             )
         with c2:
-            deepseek_key = st.text_input(
-                "DeepSeek API Key",
+            moonshot_key = st.text_input(
+                "月之暗面 (Moonshot/Kimi) API Key",
                 value="",
                 type="password",
                 placeholder=mask_secret(ai_cfg.get("api_key", "")) or "未配置",
+                help="在 platform.moonshot.cn 申请；写入 .env 的 MOONSHOT_API_KEY",
+            )
+            ai_model = st.text_input(
+                "AI 模型",
+                value=ai_cfg.get("model", "moonshot-v1-32k"),
+                help="常用: moonshot-v1-32k / kimi-k2.5 / kimi-k3",
             )
             ai_enabled = st.checkbox("启用 AI 证伪", value=bool(ai_cfg.get("enabled", True)))
             portfolio_value = st.number_input(
@@ -98,13 +104,21 @@ with tab2:
         try:
             new_cfg = update_settings(
                 tushare_token=tushare_token or None,
-                deepseek_key=deepseek_key or None,
+                ai_api_key=moonshot_key or None,
                 tushare_api_url=tushare_api_url,
                 ai_enabled=ai_enabled,
                 portfolio_value=portfolio_value,
                 benchmark_index=benchmark,
                 keep_secrets_in_yaml=keep_in_yaml,
             )
+            # 模型名直接写 yaml
+            if ai_model and ai_model.strip():
+                raw_cfg = load_yaml()
+                raw_cfg.setdefault("ai", {})["model"] = ai_model.strip()
+                raw_cfg["ai"]["api_provider"] = "moonshot"
+                raw_cfg["ai"]["api_base_url"] = "https://api.moonshot.cn/v1"
+                save_yaml(raw_cfg)
+                new_cfg = apply_env_overrides(raw_cfg)
             apply_to_main_module(new_cfg)
             st.success("已保存。密钥写入 `.env`，其余写入 `config/default.yaml`，并已热更新当前进程。")
         except Exception as e:
@@ -118,7 +132,7 @@ with tab2:
         if raw.get("data", {}).get("tushare_token"):
             raw["data"]["tushare_token"] = mask_secret(raw["data"]["tushare_token"]) or "YOUR_TUSHARE_TOKEN_HERE"
         if raw.get("ai", {}).get("api_key"):
-            raw["ai"]["api_key"] = mask_secret(raw["ai"]["api_key"]) or "YOUR_DEEPSEEK_API_KEY_HERE"
+            raw["ai"]["api_key"] = mask_secret(raw["ai"]["api_key"]) or "YOUR_MOONSHOT_API_KEY_HERE"
         st.json(raw)
 
 with tab3:

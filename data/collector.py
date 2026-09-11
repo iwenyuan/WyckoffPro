@@ -5,11 +5,48 @@ data/collector.py — 多源数据采集
 from __future__ import annotations
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Optional
 import pandas as pd
 import numpy as np
 from loguru import logger
+
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+
+
+def _is_placeholder_token(token: str) -> bool:
+    t = (token or "").strip()
+    return (not t) or t.startswith("YOUR_") or t in {"None", "null", "undefined"}
+
+
+@contextmanager
+def _without_system_proxy():
+    """
+    临时绕过系统/环境代理。A 股数据源（东方财富等）走本地代理常被 ConnectionReset。
+    """
+    saved = {k: os.environ.pop(k, None) for k in _PROXY_ENV_KEYS}
+    prev_no = os.environ.get("NO_PROXY")
+    prev_no_l = os.environ.get("no_proxy")
+    os.environ["NO_PROXY"] = "*"
+    os.environ["no_proxy"] = "*"
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+        if prev_no is None:
+            os.environ.pop("NO_PROXY", None)
+        else:
+            os.environ["NO_PROXY"] = prev_no
+        if prev_no_l is None:
+            os.environ.pop("no_proxy", None)
+        else:
+            os.environ["no_proxy"] = prev_no_l
 
 
 class DataCollector:
@@ -26,39 +63,50 @@ class DataCollector:
         self._ts_pro = None
         self._ts_available = False
         self._ak_available = False
-        self.last_fetch_metrics = {"timestamp": "N/A", "duration": 0, "source": "N/A"}
+        self.last_error: str = ""
+        self.last_fetch_metrics = {
+            "timestamp": "N/A", "duration": 0, "source": "N/A", "error": ""
+        }
         self._init_sources()
 
     def _init_sources(self):
         """初始化数据源"""
-        # 尝试初始化 Tushare
-        if self.tushare_token:
+        self.last_error = ""
+        token = self.tushare_token
+        if _is_placeholder_token(token):
+            logger.info("未配置有效 Tushare Token，将优先使用 AkShare")
+        else:
             try:
                 import tushare as ts
-                self._ts_pro = ts.pro_api(self.tushare_token)
-                # 可选自定义 API 地址（代理）；未配置则走官方默认
-                api_url = self.config.get("tushare_api_url") or os.getenv("TUSHARE_API_URL")
-                if api_url:
-                    self._ts_pro._DataApi__http_url = api_url
-                    logger.info(f"Tushare 使用自定义 API: {api_url}")
-
-                # 测试连通性
-                self._ts_pro.trade_cal(exchange="SSE", start_date="20240101", end_date="20240102")
+                with _without_system_proxy():
+                    self._ts_pro = ts.pro_api(token)
+                    api_url = self.config.get("tushare_api_url") or os.getenv("TUSHARE_API_URL")
+                    if api_url:
+                        self._ts_pro._DataApi__http_url = api_url
+                        logger.info(f"Tushare 使用自定义 API: {api_url}")
+                    self._ts_pro.trade_cal(
+                        exchange="SSE", start_date="20240101", end_date="20240102"
+                    )
                 self._ts_available = True
                 logger.info("✅ Tushare 初始化成功")
             except Exception as e:
+                self._ts_available = False
+                self._ts_pro = None
+                self.last_error = f"Tushare初始化失败: {e}"
                 logger.warning(f"⚠️ Tushare 初始化失败：{e}，将降级到 AkShare")
 
-        # 尝试初始化 AkShare
         try:
-            import akshare as ak
+            import akshare as ak  # noqa: F401
             self._ak_available = True
             logger.info("✅ AkShare 可用（备用数据源）")
         except Exception as e:
+            self._ak_available = False
             logger.warning(f"⚠️ AkShare 不可用：{e}")
+            if not self.last_error:
+                self.last_error = f"AkShare不可用: {e}"
 
         if not self._ts_available and not self._ak_available:
-            logger.error("❌ 没有可用的数据源！请检查依赖安装。")
+            logger.error("❌ 没有可用的数据源！请检查依赖安装与 Tushare Token。")
 
     # ─── 公共接口 ───
     def fetch_klines(self, stock_code: str, timeframe: str = "daily",
@@ -68,7 +116,8 @@ class DataCollector:
         返回标准化的 DataFrame。
         """
         start_time = time.time()
-        source = "Tushare" if self._ts_available else "AkShare"
+        errors = []
+        source_used = "N/A"
 
         if not end_date:
             end_date = datetime.now().strftime("%Y%m%d")
@@ -76,33 +125,67 @@ class DataCollector:
             years = self.config.get("history_years", 5)
             start_date = (datetime.now() - timedelta(days=years * 365)).strftime("%Y%m%d")
 
+        start_date = str(start_date).replace("-", "")[:8]
+        end_date = str(end_date).replace("-", "")[:8]
+
         logger.info(f"采集K线 {stock_code} [{timeframe}] {start_date}~{end_date}")
 
         df = None
         if self._ts_available:
             try:
-                df = self._fetch_tushare(stock_code, timeframe, start_date, end_date)
+                with _without_system_proxy():
+                    df = self._fetch_tushare(stock_code, timeframe, start_date, end_date)
+                if df is not None and not df.empty:
+                    source_used = "Tushare"
+                else:
+                    errors.append("Tushare返回空（权限不足/无新数据/积分不够）")
             except Exception as e:
+                errors.append(f"Tushare: {e}")
                 logger.warning(f"Tushare 采集失败：{e}，降级到 AkShare")
 
         if df is None or df.empty:
             if self._ak_available:
-                try:
-                    df = self._fetch_akshare(stock_code, timeframe, start_date, end_date)
-                except Exception as e:
-                    logger.error(f"AkShare 采集也失败：{e}")
+                last_ak_err = None
+                for attempt in range(2):
+                    try:
+                        with _without_system_proxy():
+                            df = self._fetch_akshare(stock_code, timeframe, start_date, end_date)
+                        if df is not None and not df.empty:
+                            source_used = "AkShare"
+                            break
+                        last_ak_err = "AkShare返回空"
+                    except Exception as e:
+                        last_ak_err = str(e)
+                        logger.warning(f"AkShare 采集失败（第{attempt+1}次）: {e}")
+                        time.sleep(0.8 * (attempt + 1))
+                if (df is None or df.empty) and last_ak_err:
+                    errors.append(f"AkShare: {last_ak_err}")
+            else:
+                errors.append("AkShare不可用")
+
+        if not self._ts_available and not any("Tushare" in e for e in errors):
+            errors.insert(0, "未配置有效Tushare Token")
 
         if df is None or df.empty:
-            logger.warning(f"无法获取 {stock_code} 数据")
+            self.last_error = "；".join(errors) if errors else "未知原因"
+            self.last_fetch_metrics = {
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "duration": round(time.time() - start_time, 2),
+                "source": source_used,
+                "error": self.last_error,
+            }
+            logger.warning(f"无法获取 {stock_code} 数据：{self.last_error}")
             return pd.DataFrame()
 
         duration = time.time() - start_time
+        self.last_error = ""
         self.last_fetch_metrics = {
             "timestamp": datetime.now().strftime("%H:%M:%S"),
             "duration": round(duration, 2),
-            "source": source
+            "source": source_used,
+            "error": "",
         }
-        
+
         return self._standardize(df, stock_code, timeframe)
 
     def update_stock(self, stock_code: str):
@@ -174,12 +257,15 @@ class DataCollector:
             end_date = datetime.now().strftime("%Y%m%d")
         if not start_date:
             start_date = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
+        start_date = str(start_date).replace("-", "")[:8]
+        end_date = str(end_date).replace("-", "")[:8]
 
         if self._ts_available:
             try:
-                df = self._ts_pro.index_daily(
-                    ts_code=index_code, start_date=start_date, end_date=end_date
-                )
+                with _without_system_proxy():
+                    df = self._ts_pro.index_daily(
+                        ts_code=index_code, start_date=start_date, end_date=end_date
+                    )
                 if df is not None and not df.empty:
                     df = df.rename(columns={"vol": "volume", "ts_code": "index_code"})
                     df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
@@ -195,12 +281,14 @@ class DataCollector:
         if self._ak_available:
             try:
                 import akshare as ak
-                symbol = "sh000001" if index_code.endswith(".SH") else f"sz{index_code.split('.')[0]}"
                 if index_code == "000001.SH":
                     symbol = "sh000001"
                 elif index_code == "399001.SZ":
                     symbol = "sz399001"
-                df = ak.stock_zh_index_daily(symbol=symbol)
+                else:
+                    symbol = "sh000001" if index_code.endswith(".SH") else f"sz{index_code.split('.')[0]}"
+                with _without_system_proxy():
+                    df = ak.stock_zh_index_daily(symbol=symbol)
                 if df is not None and not df.empty:
                     df = df.rename(columns={"date": "trade_date", "volume": "volume"})
                     df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
@@ -221,20 +309,31 @@ class DataCollector:
             end_date = datetime.now().strftime("%Y%m%d")
         if not start_date:
             start_date = (datetime.now() - timedelta(days=800)).strftime("%Y%m%d")
+        start_date = str(start_date).replace("-", "")[:8]
+        end_date = str(end_date).replace("-", "")[:8]
 
         if self._ts_available:
             try:
-                df = self._ts_pro.trade_cal(
-                    exchange="SSE", start_date=start_date, end_date=end_date, is_open="1"
-                )
+                with _without_system_proxy():
+                    df = self._ts_pro.trade_cal(
+                        exchange="SSE", start_date=start_date, end_date=end_date, is_open="1"
+                    )
                 if df is not None and not df.empty:
                     df["cal_date"] = pd.to_datetime(df["cal_date"]).dt.strftime("%Y-%m-%d")
                     df["is_open"] = 1
                     return df[["cal_date", "is_open"]]
             except Exception as e:
                 logger.warning(f"交易日历获取失败: {e}")
-        return pd.DataFrame()
 
+        # Tushare 不可用时：用工作日近似生成日历，避免缺口误判
+        rows = []
+        cur = pd.to_datetime(start_date).date()
+        end = pd.to_datetime(end_date).date()
+        while cur <= end:
+            if cur.weekday() < 5:
+                rows.append({"cal_date": cur.isoformat(), "is_open": 1})
+            cur += timedelta(days=1)
+        return pd.DataFrame(rows)
     def ensure_benchmark_and_calendar(self, benchmark: str = "000001.SH",
                                       max_trading_gap: int = 1) -> dict:
         """
@@ -246,10 +345,14 @@ class DataCollector:
         result = {"index_rows": 0, "calendar_rows": 0, "index_latest": None}
         cal = TradingCalendar(self.storage)
 
-        # 交易日历：本地过少则拉取
+        # 交易日历：条数过少，或最大日期未覆盖到今天 → 增量续写
         local_cal = self.storage.get_trade_dates() if self.storage else []
-        if len(local_cal) < 200:
-            df_cal = self.fetch_trade_calendar()
+        if len(local_cal) < 200 or cal.is_calendar_behind():
+            start = None
+            mx = cal.max_date()
+            if mx is not None:
+                start = (mx + timedelta(days=1)).strftime("%Y%m%d")
+            df_cal = self.fetch_trade_calendar(start_date=start)
             if not df_cal.empty:
                 result["calendar_rows"] = cal.refresh_from_df(df_cal)
 
@@ -332,35 +435,33 @@ class DataCollector:
         period_map = {"daily": "daily", "weekly": "weekly", "monthly": "monthly", "hourly": "60"}
         period = period_map.get(timeframe, "daily")
 
-        # 处理可能带有时间的日期字符串 (YYYYMMDD HH:MM:SS)
-        start_clean = start_date.replace("-", "").replace(":", "").replace(" ", "")[:8]
-        end_clean = end_date.replace("-", "").replace(":", "").replace(" ", "")[:8]
-        
-        start_str = f"{start_clean[:4]}-{start_clean[4:6]}-{start_clean[6:8]}"
-        end_str = f"{end_clean[:4]}-{end_clean[4:6]}-{end_clean[6:8]}"
+        # AkShare / 东方财富要求 YYYYMMDD（不要带横线）
+        start_compact = str(start_date).replace("-", "").replace(":", "").replace(" ", "")[:8]
+        end_compact = str(end_date).replace("-", "").replace(":", "").replace(" ", "")[:8]
 
         try:
             df = ak.stock_zh_a_hist(
                 symbol=ak_code, period=period,
-                start_date=start_str, end_date=end_str,
+                start_date=start_compact, end_date=end_compact,
                 adjust="qfq"
             )
         except Exception:
             if timeframe == "hourly":
-                # 小时线如果 hist 失败，尝试实时的分钟数据（可能获取量有限）
-                df = pd.DataFrame() 
+                df = pd.DataFrame()
             else:
-                df = ak.stock_zh_a_daily(symbol=f"sz{ak_code}" if ak_code.startswith("0") or ak_code.startswith("3") else f"sh{ak_code}",
-                                          start_date=start_str, end_date=end_str, adjust="qfq")
+                # 备用接口同样使用紧凑日期
+                prefix = "sz" if ak_code.startswith(("0", "3")) else "sh"
+                df = ak.stock_zh_a_daily(
+                    symbol=f"{prefix}{ak_code}",
+                    start_date=start_compact, end_date=end_compact, adjust="qfq"
+                )
 
         if df is not None and not df.empty:
-            # 标准化列名
             col_map = {
                 "日期": "trade_date", "开盘": "open", "最高": "high",
                 "最低": "low", "收盘": "close", "成交量": "volume",
                 "成交额": "amount", "换手率": "turnover_rate", "涨跌幅": "pct_change",
                 "振幅": "amplitude",
-                # 英文列名映射
                 "date": "trade_date", "Date": "trade_date"
             }
             df = df.rename(columns=col_map)

@@ -123,7 +123,7 @@ class AIAdvisor:
 
     def _call_llm(self, stock_code: str, qs: QuantScores, adj: Dict,
                   uc: UserContext, channel_levels, pnf_targets: dict) -> Dict:
-        """构建Prompt并调用DeepSeek"""
+        """构建 Prompt 并调用 LLM（月之暗面等 OpenAI 兼容接口）"""
         template = _load_template("advice_generation.md")
         if not template:
             return self._rule_based_advice(stock_code, qs, adj, uc, channel_levels, pnf_targets)

@@ -55,10 +55,10 @@ backtest:
   walkforward_min_bars: 60
 ai:
   enabled: false
-  api_provider: deepseek
-  api_base_url: https://api.deepseek.com
-  api_key: YOUR_DEEPSEEK_API_KEY_HERE
-  model: deepseek-chat
+  api_provider: moonshot
+  api_base_url: https://api.moonshot.cn/v1
+  api_key: YOUR_MOONSHOT_API_KEY_HERE
+  model: moonshot-v1-32k
   max_tokens: 2000
   daily_token_budget: 200000
   temperature: 0.1
